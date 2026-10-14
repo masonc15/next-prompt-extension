@@ -18,6 +18,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { zstdDecompressSync } from "node:zlib";
 import {
 	CURSOR_MARKER,
 	Editor,
@@ -231,6 +232,15 @@ describe("loadConfig", () => {
 		expect(tierFor({ api: "openai-completions" }, "priority")).toBeUndefined();
 		expect(tierFor({ api: "claude-bridge" }, "priority")).toBeUndefined();
 		expect(tierFor({ api: "openai-codex-responses" }, undefined)).toBeUndefined();
+	});
+
+	test("tierFor: native OpenAI/Codex defaults to priority without changing proxy defaults", () => {
+		expect(tierFor({ provider: "openai", api: "openai-responses" }, undefined)).toBe("priority");
+		expect(tierFor({ provider: "openai-codex", api: "openai-codex-responses" }, undefined)).toBe("priority");
+		expect(tierFor({ provider: "custom-proxy", api: "openai-responses" }, undefined)).toBeUndefined();
+		expect(tierFor({ provider: "openai", api: "openai-completions" }, undefined)).toBeUndefined();
+		expect(tierFor({ provider: "openai", api: "openai-responses" }, "default")).toBe("default");
+		expect(tierFor({ provider: "openai-codex", api: "openai-codex-responses" }, "flex")).toBe("flex");
 	});
 
 	test("T2: missing both files returns empty object (no throw)", () => {
@@ -7212,6 +7222,87 @@ describe("suggestion quality corpus (deterministic)", () => {
 // ---------------------------------------------------------------------------
 // Model picker (terminal-sized, searchable)
 // ---------------------------------------------------------------------------
+
+describe("suggestion priority service tier", () => {
+	async function captureTier(host: "pi" | "omp", model: { provider: string; id: string; api: string }, configured?: "priority" | "default" | "flex" | "auto") {
+		const path = join(tmpHome, "next-prompt.json");
+		if (configured === undefined) rmSync(path, { force: true });
+		else writeFile(tmpHome, "next-prompt.json", JSON.stringify({ serviceTier: configured }));
+		let tier: unknown = "not called";
+		if (host === "pi") {
+			const { fake } = await setup({ branch: [assistantEntry("reply")], model });
+			const registry = (fake.ctx as { modelRegistry: { complete: (...args: unknown[]) => Promise<unknown> } }).modelRegistry;
+			const complete = registry.complete;
+			registry.complete = async (...args) => {
+				tier = (args[2] as { serviceTier?: unknown }).serviceTier;
+				return complete(...args);
+			};
+			await fake.handlers.get("agent_settled")!({}, fake.ctx);
+		} else {
+			const { fake } = await setupOmp({ branch: [assistantEntry("reply")], model });
+			setOmpCompletionModuleForTests(async () => ({ completeSimple: async (_model, _context, options) => {
+				tier = options?.serviceTier;
+				return { content: [{ type: "text", text: "Check the next step" }], stopReason: "stop" } as AssistantMessage;
+			} }));
+			await fake.handlers.get("agent_end")!({}, fake.ctx);
+		}
+		return tier;
+	}
+
+	test("Pi and OMP both forward priority for OpenAI and Codex suggestions without config", async () => {
+		for (const host of ["pi", "omp"] as const) {
+			for (const [provider, api] of [["openai", "openai-responses"], ["openai-codex", "openai-codex-responses"]]) {
+				expect(await captureTier(host, { provider: provider!, api: api!, id: "gpt-5.4" })).toBe("priority");
+			}
+		}
+	});
+
+	test("both hosts honor an explicit priority tier and deliberate overrides", async () => {
+		for (const host of ["pi", "omp"] as const) {
+			for (const tier of ["priority", "default", "flex", "auto"] as const) {
+				expect(await captureTier(host, { provider: "openai-codex", api: "openai-codex-responses", id: "gpt-5.4" }, tier)).toBe(tier);
+			}
+		}
+	});
+
+	test("unsupported APIs and third-party defaults do not receive priority", async () => {
+		for (const host of ["pi", "omp"] as const) {
+			expect(await captureTier(host, { provider: "anthropic", api: "anthropic-messages", id: "claude" }, "priority")).toBeUndefined();
+			expect(await captureTier(host, { provider: "openai", api: "openai-completions", id: "gpt" }, "priority")).toBeUndefined();
+			expect(await captureTier(host, { provider: "proxy", api: "openai-responses", id: "custom" })).toBeUndefined();
+		}
+	});
+
+	test("actual Pi OpenAI/Codex adapters serialize service_tier priority on the wire (mock HTTP only)", async () => {
+		const adapters = [
+			{ api: "openai-responses", provider: "openai", adapter: await import("@earendil-works/pi-ai/api/openai-responses") },
+			{ api: "openai-codex-responses", provider: "openai-codex", adapter: await import("@earendil-works/pi-ai/api/openai-codex-responses") },
+		];
+		const jwt = `test.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" } })).toString("base64")}.test`;
+		for (const { api, provider, adapter } of adapters) {
+			const model = { api, provider, id: "gpt-5.4", name: "Wire fixture", baseUrl: "http://127.0.0.1:1/v1", reasoning: true, input: ["text"], contextWindow: 32000, maxTokens: 4096, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+			const bodies: Array<Record<string, unknown>> = [];
+			const result = await adapter.stream(model as never, { messages: [{ role: "user", content: "Suggest the next step", timestamp: 0 }] }, {
+				apiKey: jwt, transport: "sse", maxRetries: 0, serviceTier: tierFor(model, undefined),
+				fetch: Object.assign(async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+					const body = init?.body ?? (input instanceof Request ? await input.text() : "");
+					const bytes = new Uint8Array(await new Response(body as BodyInit).arrayBuffer());
+					// The real Codex SSE adapter compresses its JSON body with zstd.
+					const json = new Headers(init?.headers).get("content-encoding") === "zstd"
+						? zstdDecompressSync(bytes).toString("utf8") : new TextDecoder().decode(bytes);
+					bodies.push(JSON.parse(json));
+					// A non-retryable mocked response ends the stream; no live API
+					// is contacted and no tokens or service-tier charges are spent.
+					return new Response(JSON.stringify({ error: { message: "mock request captured" } }), { status: 400, headers: { "content-type": "application/json" } });
+				}, { preconnect() {} }),
+			}).result();
+			if (bodies.length === 0) throw new Error(`${api}: request was not sent: ${result.errorMessage}`);
+			expect(bodies).toHaveLength(1);
+			expect(bodies[0]!.service_tier).toBe("priority");
+			expect(result.stopReason).toBe("error");
+		}
+	});
+});
 
 describe("suggestion effort controls", () => {
 	const a: SuggestionPickerModel = {

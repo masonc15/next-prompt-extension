@@ -154,7 +154,8 @@ export interface NextPromptConfig {
 	thinking?: ThinkingLevel;
 	/**
 	 * OpenAI `service_tier` for the suggestion call ("priority" = fast mode).
-	 * Sent only to OpenAI Responses / Codex models; ignored elsewhere.
+	 * Defaults to priority for native OpenAI Responses / Codex models.
+	 * An explicit tier overrides that default; unsupported APIs ignore it.
 	 */
 	serviceTier?: ServiceTier;
 	/** Key id that accepts the suggestion (any pi-tui KeyId). Defaults to "alt+/". */
@@ -374,13 +375,15 @@ const SERVICE_TIER_APIS: readonly string[] = [
 	"openai-responses",
 ];
 
-/** The configured service tier if this model's API accepts one, else undefined. */
+/** Prefer fast mode for native OpenAI/Codex; never auto-enable it on a proxy. */
 export function tierFor(
-	model: { api?: unknown },
+	model: { api?: unknown; provider?: unknown },
 	tier: ServiceTier | undefined,
 ): ServiceTier | undefined {
-	return typeof model.api === "string" && SERVICE_TIER_APIS.includes(model.api)
-		? tier
+	if (typeof model.api !== "string" || !SERVICE_TIER_APIS.includes(model.api)) return undefined;
+	if (tier !== undefined) return tier;
+	return model.provider === "openai" || model.provider === "openai-codex"
+		? "priority"
 		: undefined;
 }
 const THINKING_LEVELS: readonly string[] = [
@@ -3076,6 +3079,7 @@ export interface OmpCompletionModule {
 			signal?: AbortSignal;
 			reasoning?: unknown;
 			maxTokens?: unknown;
+			serviceTier?: ServiceTier;
 		},
 	) => Promise<AssistantMessage>;
 }
@@ -4040,6 +4044,7 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 			signal: options.signal,
 			reasoning: options.reasoning,
 			maxTokens: options.maxTokens,
+			serviceTier: tierFor(model, options.serviceTier),
 		});
 	}
 
