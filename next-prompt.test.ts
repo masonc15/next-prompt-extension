@@ -38,6 +38,10 @@ import {
 	buildMessages,
 	buildTranscript,
 	configureInteractively,
+	chooseSuggestionModel,
+	chooseSuggestionEffort,
+	suggestionEffortLevels,
+	suggestionModelUsage,
 	consentChoiceFromLabel,
 	createPicker,
 	DEFAULT_ACCEPT_KEY,
@@ -77,6 +81,8 @@ import {
 	type NextPromptConfig,
 	type OmpCompletionModule,
 	type SuggestionCtx,
+	type SuggestionPickerContext,
+	type SuggestionPickerModel,
 	type SuggestionState,
 } from "./next-prompt.ts";
 
@@ -1929,6 +1935,8 @@ function makeFake(opts: {
 	completeError?: Error;
 	model?: { provider: string; id: string; baseUrl?: string };
 	findModel?: (p: string, m: string) => unknown;
+	availableModels?: Array<{ provider: string; id: string; name?: string }>;
+	scopedModels?: Array<{ model: { provider: string; id: string } }>;
 	mode?: string;
 	projectTrusted?: boolean;
 	hasPriorEditor?: boolean;
@@ -1988,6 +1996,7 @@ function makeFake(opts: {
 		selects: Array<[string, string[]]>;
 	};
 	handlers: Map<string, (e: unknown, ctx: unknown) => unknown>;
+	commands: Map<string, (args: string, ctx: unknown) => unknown>;
 	/** Footer statuses set through ctx.ui.setStatus, by key. */
 	statuses: Map<string, string>;
 	/** Shortcuts registered through pi.registerShortcut, by key. */
@@ -2054,13 +2063,16 @@ function makeFake(opts: {
 	const shortcuts = new Map<string, (ctx: unknown) => unknown>();
 	const appended: unknown[] = [];
 	const handlers = new Map<string, (e: unknown, ctx: unknown) => unknown>();
+	const commands = new Map<string, (args: string, ctx: unknown) => unknown>();
 	const ctx = {
 		cwd: "/tmp",
 		mode: opts.mode ?? "tui",
+		scopedModels: opts.scopedModels ?? [],
 		isIdle: () => idle,
 		isProjectTrusted: () => opts.projectTrusted ?? true,
 		model: opts.model ?? { provider: "openai", id: "gpt" },
 		modelRegistry: {
+			getAvailable: () => opts.availableModels ?? [],
 			find: ((p: string, m: string) => opts.findModel?.(p, m)) as never,
 			complete: async (
 				model: unknown,
@@ -2221,8 +2233,8 @@ function makeFake(opts: {
 		on: (event: string, handler: (e: unknown, c: unknown) => unknown) => {
 			handlers.set(event, handler);
 		},
-		registerCommand: (_name: string, _options: unknown) => {
-			// No-op stub for tests; the config command is exercised via configureInteractively.
+		registerCommand: (name: string, options: { handler: (args: string, ctx: unknown) => unknown }) => {
+			commands.set(name, options.handler);
 		},
 	} as unknown as import("@earendil-works/pi-coding-agent").ExtensionAPI;
 	return {
@@ -2275,6 +2287,7 @@ function makeFake(opts: {
 		},
 		calls,
 		handlers,
+		commands,
 		statuses,
 		shortcuts,
 		appended,
@@ -7199,6 +7212,351 @@ describe("suggestion quality corpus (deterministic)", () => {
 // ---------------------------------------------------------------------------
 // Model picker (terminal-sized, searchable)
 // ---------------------------------------------------------------------------
+
+describe("suggestion effort controls", () => {
+	const a: SuggestionPickerModel = {
+		provider: "openai", id: "a", reasoning: true,
+		thinkingLevelMap: { minimal: null, low: "low", medium: null, high: "high", xhigh: "xhigh", max: null },
+	};
+	const b: SuggestionPickerModel = { provider: "openai", id: "b", reasoning: true };
+	const keys = { left: "\x1b[D", right: "\x1b[C", up: "\x1b[A", down: "\x1b[B", enter: "\r", escape: "\x1b" };
+	const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
+
+	function pickerContext(inputs: string[][], models = [a, b], active = a) {
+		const screens: string[][] = [];
+		let step = 0;
+		const ctx: SuggestionPickerContext = {
+			model: active,
+			modelRegistry: { getAvailable: () => models, find: (p, id) => models.find((m) => m.provider === p && m.id === id) },
+			ui: {
+				select: async () => { throw new Error("must use the custom picker"); },
+				custom: <T,>(factory: Parameters<NonNullable<SuggestionPickerContext["ui"]["custom"]>>[0]) => new Promise<T>((resolve, reject) => {
+					const host = { terminal: { rows: 24 }, requestRender() {} };
+					Promise.resolve(factory(host as never, theme, {}, resolve as never)).then((component) => {
+						screens.push([...component.render(80)]);
+						for (const input of inputs[step++] ?? [keys.escape]) {
+							component.handleInput?.(input);
+							screens.push([...component.render(80)]);
+						}
+					}).catch(reject);
+				}),
+			},
+		};
+		return { ctx, screens };
+	}
+
+	test("uses Pi's declared support ladder and OMP's explicit effort metadata", () => {
+		expect(suggestionEffortLevels(a)).toEqual([undefined, "low", "high", "xhigh"]);
+		expect(suggestionEffortLevels(b)).toEqual([undefined, "minimal", "low", "medium", "high"]);
+		expect(suggestionEffortLevels({ ...a, reasoning: false })).toEqual([undefined]);
+		expect(suggestionEffortLevels({ ...a, thinking: { efforts: ["low", "high", "max"] } })).toEqual([undefined, "low", "high", "max"]);
+		expect(suggestionEffortLevels({ ...a, thinking: undefined })).toEqual([undefined]);
+		expect(suggestionEffortLevels(undefined)).toEqual([undefined, "minimal", "low", "medium", "high", "xhigh", "max"]);
+	});
+
+	test("left/right changes the highlighted model's effort; Enter returns both settings", async () => {
+		const { ctx, screens } = pickerContext([[keys.right, keys.enter]]);
+		const update = await chooseSuggestionModel(ctx, { model: { provider: "openai", model: "a" }, thinking: "low" }, true);
+		expect(update).toEqual({ model: { provider: "openai", model: "a" }, thinking: "high" });
+		expect(screens[0]).toContain("Effort: low");
+		expect(screens[1]).toContain("Effort: high");
+		expect(screens[1]!.some((line) => line.includes("←→ effort"))).toBe(true);
+	});
+
+	test("untouched effort is not written; drafts are local to the highlighted model", async () => {
+		const current = { model: { provider: "openai", model: "a" }, thinking: "low" as const };
+		const other = pickerContext([[keys.right, keys.down, keys.enter]]);
+		expect(await chooseSuggestionModel(other.ctx, current, true)).toEqual({ model: { provider: "openai", model: "b" } });
+		expect(other.screens[2]).toContain("Effort: low");
+		const back = pickerContext([[keys.right, keys.down, keys.up, keys.enter]]);
+		expect(await chooseSuggestionModel(back.ctx, current, true)).toEqual({ model: { provider: "openai", model: "a" }, thinking: "high" });
+		const unchanged = pickerContext([[keys.enter]]);
+		const update = await chooseSuggestionModel(unchanged.ctx, current, true);
+		expect("thinking" in update!).toBe(false);
+	});
+
+	test("left wraps to supported maximum; right wraps to model default", async () => {
+		const { ctx } = pickerContext([[keys.left, keys.right, keys.enter]]);
+		const update = await chooseSuggestionModel(ctx, { model: { provider: "openai", model: "a" } }, true);
+		expect(update).toEqual({ model: { provider: "openai", model: "a" }, thinking: undefined });
+	});
+
+	test("unsupported saved efforts stay visible, never silently changed", async () => {
+		const current = { model: { provider: "openai", model: "a" }, thinking: "max" as const };
+		const untouched = pickerContext([[keys.enter]]);
+		expect(await chooseSuggestionModel(untouched.ctx, current, true)).toEqual({ model: { provider: "openai", model: "a" } });
+		expect(untouched.screens[0]).toContain("Effort: max (unsupported; ←→ to change)");
+		const cleared = pickerContext([[keys.right, keys.enter]]);
+		expect(await chooseSuggestionModel(cleared.ctx, current, true)).toEqual({ model: { provider: "openai", model: "a" }, thinking: undefined });
+	});
+
+	test("Escape discards model and effort drafts; a fresh picker starts unchanged", async () => {
+		const current = { model: { provider: "openai", model: "a" }, thinking: "low" as const };
+		const cancelled = pickerContext([[keys.right, keys.escape]]);
+		expect(await chooseSuggestionModel(cancelled.ctx, current, true)).toBeUndefined();
+		const fresh = pickerContext([[keys.enter]]);
+		expect(await chooseSuggestionModel(fresh.ctx, current, true)).toEqual({ model: { provider: "openai", model: "a" } });
+		expect(fresh.screens[0]).toContain("Effort: low");
+	});
+
+	test("search and effort adjustment work together; no matches cannot adjust or confirm", async () => {
+		const { ctx, screens } = pickerContext([["b", keys.right, keys.enter]]);
+		expect(await chooseSuggestionModel(ctx, { thinking: "low" }, true)).toEqual({ model: { provider: "openai", model: "b" }, thinking: "medium" });
+		const empty = pickerContext([["no-such-model", keys.right, keys.enter, keys.escape]]);
+		expect(await chooseSuggestionModel(empty.ctx, {}, true)).toBeUndefined();
+		expect(empty.screens[1]).toContain("Effort: no model selected");
+		expect(screens.every((lines) => lines.every((line) => visibleWidth(line) <= 80))).toBe(true);
+	});
+
+	test("follow-current uses the active model's capability ladder", async () => {
+		const { ctx } = pickerContext([[keys.right, keys.enter]]);
+		expect(await chooseSuggestionModel(ctx, {}, true)).toEqual({ model: undefined, thinking: "low" });
+	});
+
+	test("non-reasoning models show only model default", async () => {
+		const plain = { ...a, reasoning: false };
+		const { ctx, screens } = pickerContext([[keys.right, keys.enter]], [plain], plain);
+		expect(await chooseSuggestionModel(ctx, {}, true)).toEqual({ model: undefined });
+		expect(screens[0]).toContain("Effort: model default (no adjustable reasoning)");
+	});
+
+	test("effort-only command saves one key and uses it on the next suggestion without reloading", async () => {
+		const config = { model: { provider: "openai", model: "a" }, thinking: "high", renderMode: "ghost", allowCrossProvider: true, allowCrossProviderPairs: [["openai", "openai"]] };
+		writeFile(tmpHome, "next-prompt.json", JSON.stringify(config));
+		const { fake } = await setup({ branch: [assistantEntry("reply")], availableModels: [a], findModel: () => a, selectResult: "low" });
+		fake.setEditorText("unfinished draft");
+		const installs = fake.editorComponentCalls;
+		(fake.ctx as { reload?: () => Promise<void> }).reload = async () => { throw new Error("must not reload"); };
+		await fake.commands.get("next-prompt-effort")!("", fake.ctx);
+		expect(fake.calls.selects).toHaveLength(1);
+		expect(fake.editorText).toBe("unfinished draft");
+		expect(fake.editorComponentCalls).toBe(installs);
+		expect(JSON.parse(readFileSync(join(tmpHome, "next-prompt.json"), "utf8"))).toEqual({ ...config, thinking: "low" });
+		fake.setEditorText("");
+		await fake.handlers.get("agent_settled")!({}, fake.ctx);
+		expect(fake.calls.complete.at(-1)?.reasoningEffort).toBe("low");
+	});
+
+	test("integrated selection saves model and effort atomically; cancelling writes neither", async () => {
+		writeFile(tmpHome, "next-prompt.json", JSON.stringify({ model: { provider: "openai", model: "a" }, thinking: "low", debug: false }));
+		const { fake } = await setup({ availableModels: [a], findModel: () => a });
+		const picker = pickerContext([[keys.right, keys.escape]]);
+		(fake.ctx as SuggestionPickerContext).ui.custom = picker.ctx.ui.custom;
+		const before = readFileSync(join(tmpHome, "next-prompt.json"), "utf8");
+		await fake.commands.get("next-prompt-model")!("", fake.ctx);
+		expect(readFileSync(join(tmpHome, "next-prompt.json"), "utf8")).toBe(before);
+		const commit = pickerContext([[keys.right, keys.enter]]);
+		(fake.ctx as SuggestionPickerContext).ui.custom = commit.ctx.ui.custom;
+		await fake.commands.get("next-prompt-model")!("", fake.ctx);
+		expect(JSON.parse(readFileSync(join(tmpHome, "next-prompt.json"), "utf8"))).toEqual({ model: { provider: "openai", model: "a" }, thinking: "high", debug: false });
+	});
+
+	test("effort-only alias can clear the override, while cancellation saves nothing", async () => {
+		writeFile(tmpHome, "next-prompt.json", JSON.stringify({ thinking: "low" }));
+		const { fake } = await setup({ selectResult: THINKING_OPTIONS[0] });
+		await fake.commands.get("next-prompt-config")!("effort", fake.ctx);
+		expect(JSON.parse(readFileSync(join(tmpHome, "next-prompt.json"), "utf8"))).toEqual({});
+		(fake.ctx as { ui: { select: () => Promise<undefined> } }).ui.select = async () => undefined;
+		await fake.commands.get("next-prompt-effort")!("", fake.ctx);
+		expect(readFileSync(join(tmpHome, "next-prompt.json"), "utf8")).toBe("{}\n");
+	});
+
+	test("the full wizard starts its effort step on the inline adjustment", async () => {
+		const { ctx, screens } = pickerContext([[keys.right, keys.enter], [keys.escape], [keys.enter]]);
+		const wizardCtx = { ...ctx, ui: { ...ctx.ui, input: async () => undefined } };
+		const out = await configureInteractively(wizardCtx, { model: { provider: "openai", model: "a" }, thinking: "low" }, true);
+		expect(out?.thinking).toBe("high");
+		expect(screens.some((lines) => lines.includes("→ high ✓"))).toBe(true);
+	});
+
+	test("the effort detail row stays inside short and narrow terminals", () => {
+		for (const rows of [10, 16, 24, 40]) {
+			for (const width of [40, 80, 120]) {
+				const picker = createPicker("Suggestion model", Array.from({ length: 100 }, (_, i) => ({ value: String(i), label: `model-${i}` })), "0", theme, () => rows, () => {}, {
+					search: true, status: () => "Effort: model default", adjust: () => {},
+				});
+				const lines = picker.render(width);
+				expect(lines.length).toBeLessThanOrEqual(Math.max(rows, 10));
+				expect(lines.every((line) => visibleWidth(line) <= width)).toBe(true);
+			}
+		}
+	});
+});
+
+describe("quick suggestion model selection", () => {
+	const a = { provider: "openai", id: "a", name: "Model A" };
+	const b = { provider: "openai", id: "b", name: "Model B" };
+	const c = { provider: "other", id: "c" };
+	const scope = [{ model: b }, { model: a }];
+	const response = (model: string, provider = "openai") => JSON.stringify({
+		type: "message", message: { role: "assistant", provider, model, content: [] },
+	});
+
+	test("ranks scoped models by actual responses across projects, ties by scope order", async () => {
+		writeFile(tmpHome, "sessions/project-a/2026-10-13.jsonl", [response("a"), response("a"), response("b")].join("\n"));
+		writeFile(tmpHome, "sessions/project-b/2026-10-14.jsonl", [response("a"), response("c", "other"), "broken", '{"type":"usage","provider":"openai","model":"b"}'].join("\n"));
+		const usage = await suggestionModelUsage([a, b]);
+		expect([...usage]).toEqual([["openai/a", 3], ["openai/b", 1]]);
+		let choices: string[] = [];
+		const ctx = { modelRegistry: { getAvailable: () => [a, b, c] }, ui: {
+			select: async (_title: string, options: string[]) => { choices = options; return options[1]; },
+		} };
+		expect(await chooseSuggestionModel(ctx, {}, false, scope)).toEqual({ model: { provider: "openai", model: "a" } });
+		expect(choices).toEqual(["(use current model)", formatModelOption(a), formatModelOption(b)]);
+		// An empty/missing history does not lose the user's curated scope order.
+		rmSync(join(tmpHome, "sessions"), { recursive: true });
+		await chooseSuggestionModel(ctx, {}, false, scope);
+		expect(choices.slice(1)).toEqual([formatModelOption(b), formatModelOption(a)]);
+	});
+
+	test("history is limited to the latest 100 sessions and ignores symlinks", async () => {
+		for (let i = 0; i <= 100; i++) {
+			writeFile(tmpHome, `sessions/project/2026-${String(i).padStart(3, "0")}.jsonl`, response(i === 0 ? "a" : "b"));
+		}
+		symlinkSync(join(tmpHome, "sessions/project/2026-000.jsonl"), join(tmpHome, "sessions/project/9999-link.jsonl"));
+		const usage = await suggestionModelUsage([a, b]);
+		expect(usage.get("openai/a")).toBe(0);
+		expect(usage.get("openai/b")).toBe(100);
+	});
+
+	test("oversized or partially written sessions cannot break the picker", async () => {
+		writeFile(tmpHome, "sessions/project/2026-large.jsonl", `${response("a")}\n${JSON.stringify({ type: "message", message: { role: "user", content: "x".repeat(3 * 1024 * 1024) } })}\n${response("b")}`);
+		expect([...await suggestionModelUsage([a, b])]).toEqual([["openai/a", 1], ["openai/b", 0]]);
+	});
+
+	test("virtual scoped routes get credit for their physical responses", async () => {
+		writeFile(tmpHome, "sessions/project/2026-route.jsonl", [
+			JSON.stringify({ type: "model_change", provider: "other", modelId: "c" }),
+			response("a"), response("b"),
+		].join("\n"));
+		expect((await suggestionModelUsage([c])).get("other/c")).toBe(2);
+	});
+
+	test("keeps saved choices outside scope, deduplicates scope, filters unavailable models", async () => {
+		let choices: string[] = [];
+		const ctx = { modelRegistry: { getAvailable: () => [a, a, c] }, ui: {
+			select: async (_title: string, options: string[]) => { choices = options; return options[0]; },
+		} };
+		expect(await chooseSuggestionModel(ctx, { model: { provider: "other", model: "c" } }, false, scope)).toEqual({ model: { provider: "other", model: "c" } });
+		expect(choices).toEqual([formatModelOption(c), "(use current model)", formatModelOption(a)]);
+	});
+
+	test("no scope falls back to available models; cancellation and follow-current are distinct", async () => {
+		const ctx = { modelRegistry: { getAvailable: () => [a, b] }, ui: {
+			select: async (_title: string, options: string[]) => options[2],
+		} };
+		expect(await chooseSuggestionModel(ctx, {})).toEqual({ model: { provider: "openai", model: "b" } });
+		ctx.ui.select = async () => undefined as unknown as string;
+		expect(await chooseSuggestionModel(ctx, {})).toBeUndefined();
+		ctx.ui.select = async () => "(use current model)";
+		expect(await chooseSuggestionModel(ctx, { model: { provider: "openai", model: "a" } })).toEqual({ model: undefined });
+	});
+
+	test("quick command changes only the model, keeps the draft and editor, never reloads", async () => {
+		const config = { thinking: "low", renderMode: "ghost", acceptKey: "ctrl+space", autoTrigger: false, allowCrossProvider: true, allowCrossProviderPairs: [["openai", "openai"]] };
+		writeFile(tmpHome, "next-prompt.json", JSON.stringify(config));
+		const { fake } = await setup({ branch: [assistantEntry("reply")], availableModels: [a, b, c], scopedModels: scope, selectResult: formatModelOption(a), findModel: (_p, id) => ({ provider: "openai", id }) });
+		fake.setEditorText("my unfinished draft");
+		const installs = fake.editorComponentCalls;
+		(fake.ctx as { reload?: () => Promise<void> }).reload = async () => { throw new Error("must not reload"); };
+		await fake.commands.get("next-prompt-model")!("", fake.ctx);
+		expect(fake.calls.selects).toHaveLength(1);
+		expect(fake.calls.selects[0]![1]).not.toContain(formatModelOption(c));
+		expect(fake.editorText).toBe("my unfinished draft");
+		expect(fake.editorComponentCalls).toBe(installs);
+		expect(JSON.parse(readFileSync(join(tmpHome, "next-prompt.json"), "utf8"))).toEqual({ ...config, model: { provider: "openai", model: "a" } });
+		fake.setEditorText("");
+		fake.inputHandler!("\x00"); // Manual trigger uses the preserved Ctrl+Space binding.
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(fake.calls.complete.at(-1)?.model).toEqual({ provider: "openai", id: "a" });
+	});
+
+	test("config model alias skips the wizard; cancel writes nothing", async () => {
+		const { fake } = await setup({ availableModels: [a], selectResult: formatModelOption(a) });
+		await fake.commands.get("next-prompt-config")!("model", fake.ctx);
+		expect(fake.calls.selects).toHaveLength(1);
+		const before = readFileSync(join(tmpHome, "next-prompt.json"), "utf8");
+		(fake.ctx as { ui: { select: () => Promise<undefined> } }).ui.select = async () => undefined;
+		await fake.commands.get("next-prompt-model")!("", fake.ctx);
+		expect(readFileSync(join(tmpHome, "next-prompt.json"), "utf8")).toBe(before);
+	});
+
+	test("changing the model aborts an old suggestion and cannot re-arm its cached output", async () => {
+		const { fake } = await setup({ branch: [assistantEntry("reply")], deferredComplete: true, availableModels: [a], selectResult: formatModelOption(a) });
+		const pending = fake.handlers.get("agent_settled")!({}, fake.ctx);
+		expect(fake.calls.complete).toHaveLength(1);
+		await fake.commands.get("next-prompt-model")!("", fake.ctx);
+		expect(fake.calls.complete[0]!.signal?.aborted).toBe(true);
+		fake.resolveComplete({ content: [{ type: "text", text: "obsolete suggestion" }], stopReason: "stop" });
+		await pending;
+		expect(fake.widgetContent).toBeUndefined();
+	});
+
+	test("follow-current removes only the model key from disk", async () => {
+		writeFile(tmpHome, "next-prompt.json", JSON.stringify({ model: { provider: "openai", model: "a" }, thinking: "high", debug: true }));
+		const { fake } = await setup({ availableModels: [a], selectResult: "(use current model)" });
+		await fake.commands.get("next-prompt-model")!("", fake.ctx);
+		expect(JSON.parse(readFileSync(join(tmpHome, "next-prompt.json"), "utf8"))).toEqual({ thinking: "high", debug: true });
+	});
+
+	test("failed saves leave the old suggestion and model untouched", async () => {
+		writeFile(tmpHome, "real-config.json", "{}");
+		symlinkSync(join(tmpHome, "real-config.json"), join(tmpHome, "next-prompt.json"));
+		const { fake } = await setup({ branch: [assistantEntry("reply")], availableModels: [a], selectResult: formatModelOption(a) });
+		await fake.handlers.get("agent_settled")!({}, fake.ctx);
+		const suggestion = fake.widgetContent;
+		await fake.commands.get("next-prompt-model")!("", fake.ctx);
+		expect(readFileSync(join(tmpHome, "real-config.json"), "utf8")).toBe("{}");
+		expect(fake.widgetContent).toEqual(suggestion);
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain("changes not applied");
+	});
+
+	test("a quick model change cannot erase an invalid privacy policy", async () => {
+		const invalid = JSON.stringify({ allowCrossProvider: "invalid", model: { provider: "openai", model: "a" } });
+		writeFile(tmpHome, "next-prompt.json", invalid);
+		const { fake } = await setup({ availableModels: [b], selectResult: formatModelOption(b) });
+		await fake.commands.get("next-prompt-model")!("", fake.ctx);
+		expect(fake.calls.selects).toHaveLength(0);
+		expect(readFileSync(join(tmpHome, "next-prompt.json"), "utf8")).toBe(invalid);
+	});
+
+	test("privacy fallback is immediately visible and does not grant consent", async () => {
+		const { fake } = await setup({ branch: [assistantEntry("reply")], availableModels: [a], selectResult: formatModelOption(a), findModel: () => a });
+		await fake.commands.get("next-prompt-model")!("", fake.ctx);
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain("using current model");
+		expect(JSON.parse(readFileSync(join(tmpHome, "next-prompt.json"), "utf8"))).toEqual({ model: { provider: "openai", model: "a" } });
+		expect(existsSync(join(tmpHome, "next-prompt-consent.json"))).toBe(false);
+		await fake.handlers.get("agent_settled")!({}, fake.ctx);
+		expect(fake.calls.complete.at(-1)?.model).toEqual({ provider: "openai", id: "gpt" });
+	});
+
+	test("trusted project overrides are reported, never overwritten", async () => {
+		const { fake } = await setup({ availableModels: [a], selectResult: formatModelOption(a) });
+		const project = join(tmpHome, "project");
+		(fake.ctx as { cwd: string }).cwd = project;
+		const path = `${CONFIG_DIR_NAME}/next-prompt.json`;
+		const projectConfig = JSON.stringify({ model: { provider: "other", model: "c" } });
+		writeFile(project, path, projectConfig);
+		await fake.commands.get("next-prompt-model")!("", fake.ctx);
+		expect(readFileSync(join(project, path), "utf8")).toBe(projectConfig);
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain(join(project, path));
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain("overrides it");
+	});
+
+	test("noninteractive invocation does not open a picker or save config", async () => {
+		const { fake } = await setup({ mode: "print", availableModels: [a] });
+		await fake.commands.get("next-prompt-model")!("", fake.ctx);
+		expect(fake.calls.selects).toHaveLength(0);
+		expect(existsSync(join(tmpHome, "next-prompt.json"))).toBe(false);
+	});
+
+	test("model errors identify the failed model and give the direct recovery command", async () => {
+		const { fake } = await setup({ branch: [assistantEntry("reply")], completeResult: { content: [], stopReason: "error" } });
+		await fake.handlers.get("agent_settled")!({}, fake.ctx);
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain("suggestion model error (openai/gpt)");
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain("/next-prompt-model");
+	});
+});
 
 describe("model picker", () => {
 	const KEY_UP = "\u001b[A";

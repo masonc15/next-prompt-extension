@@ -69,9 +69,12 @@ import {
 	chmodSync,
 	rmSync,
 	statSync,
+	createReadStream,
 } from "node:fs";
+import { readdir } from "node:fs/promises";
+import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 
 import {
@@ -2987,6 +2990,8 @@ export interface HostCtx extends HostContextLike {
 	cwd: string;
 	isIdle: () => boolean;
 	model: Model<Api> | undefined;
+	/** Public Pi context shortlist; optional on hosts without model scoping. */
+	scopedModels?: readonly { model: SuggestionPickerModel }[];
 	modelRegistry: {
 		find(provider: string, modelId: string): Model<Api> | undefined;
 		/** Pi completion transport (absent on OMP). */
@@ -3870,7 +3875,7 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 		} catch (err) {
 			diag("complete_error", { aborted: ac.signal.aborted, ms: elapsed(), ...timing });
 			if (!ac.signal.aborted) {
-				ctx.ui.notify("next-prompt: suggestion failed", "error");
+				ctx.ui.notify("next-prompt: suggestion failed — use /next-prompt-model to change the suggestion model", "error");
 			}
 			return;
 		} finally {
@@ -3894,7 +3899,7 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 
 		if (resp.stopReason !== "stop") {
 			if (resp.stopReason === "error") {
-				ctx.ui.notify("next-prompt: suggestion model error", "warning");
+				ctx.ui.notify(`next-prompt: suggestion model error (${resolved.model.provider}/${resolved.model.id}) — use /next-prompt-model to change it`, "warning");
 			} else if (resp.stopReason === "length") {
 				// A length stop means the completion budget ran out before an
 				// instruction was written. Two distinct live causes (measured
@@ -4069,13 +4074,87 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 			: undefined;
 	}
 
+	async function changeSuggestionSettings(ctx: HostCtx, setting: "model" | "effort"): Promise<void> {
+		if (!isInteractiveContext(ctx)) {
+			ctx.ui.notify(`next-prompt: /next-prompt-${setting} requires interactive mode`, "error");
+			return;
+		}
+		const current = reloadEffective(ctx);
+		if (current.computeDisabled) {
+			ctx.ui.notify(
+				`next-prompt: invalid privacy-sensitive config; fix it before changing ${setting}`,
+				"warning",
+			);
+			return;
+		}
+		const pickerContext = ctx as unknown as SuggestionPickerContext;
+		const next = setting === "model"
+			? await chooseSuggestionModel(pickerContext, current, true, ctx.scopedModels)
+			: await chooseSuggestionEffort(pickerContext, current, true);
+		if (!next) return;
+		const saved = saveConfig(next);
+		if (!saved.saved) {
+			ctx.ui.notify(`next-prompt: failed to save ${setting}; changes not applied`, "error");
+			return;
+		}
+		// Abort the old request and invalidate its cached suggestion without
+		// replacing the editor, clearing drafts, or reloading other extensions.
+		reset();
+		notifiedFallback.value = false;
+		shownDiagnostics.clear();
+		const applied = reloadEffective(ctx);
+		syncAutoTriggerStatus(ctx);
+		const chosen = next.model;
+		if (
+			("model" in next && (
+				applied.model?.provider !== chosen?.provider ||
+				applied.model?.model !== chosen?.model
+			)) || ("thinking" in next && applied.thinking !== next.thinking)
+		) {
+			ctx.ui.notify(
+				`next-prompt: global ${setting} saved, but ${join(ctx.cwd, CONFIG_DIR_NAME, "next-prompt.json")} overrides it; edit that project's setting to apply here`,
+				"warning",
+			);
+			return;
+		}
+		const label = chosen ? `${chosen.provider}/${chosen.model}` : "the current model";
+		const effortLabel = next.thinking ?? "model default";
+		ctx.ui.notify(
+			setting === "effort"
+				? `next-prompt: suggestion effort saved — ${effortLabel}`
+				: `next-prompt: suggestion model saved — ${label}${"thinking" in next ? ` • effort: ${effortLabel}` : ""}`,
+			"info",
+		);
+		// Surface an existing privacy-policy fallback now rather than promising
+		// that a newly selected destination will be used without permission.
+		resolveSuggestionModel(ctx, applied, notifiedFallback);
+	}
+
+	api.registerCommand("next-prompt-model", {
+		description: "Choose the suggestion model; left/right adjusts its effort",
+		handler: async (_args, ctx) => changeSuggestionSettings(ctx, "model"),
+	});
+
+	api.registerCommand("next-prompt-effort", {
+		description: "Change only the suggestion model's reasoning effort",
+		handler: async (_args, ctx) => changeSuggestionSettings(ctx, "effort"),
+	});
+
 	// Interactive config command: `/next-prompt-config`. Walks the user through
 	// every configurable option EXCEPT systemPrompt (config-file only, F-15) with
 	// model-picker + dialogs, saves to the host agent dir (`~/.pi/agent` on Pi,
 	// `~/.omp/agent` on OMP), and reloads so changes take effect immediately.
 	api.registerCommand("next-prompt-config", {
 		description: "Configure the next-prompt suggestion extension",
-		handler: async (_args, ctx) => {
+		handler: async (args, ctx) => {
+			if (typeof args === "string" && args.trim() === "model") {
+				await changeSuggestionSettings(ctx, "model");
+				return;
+			}
+			if (typeof args === "string" && ["effort", "thinking"].includes(args.trim())) {
+				await changeSuggestionSettings(ctx, "effort");
+				return;
+			}
 			if (!isInteractiveContext(ctx)) {
 				ctx.ui.notify(
 					"next-prompt: /next-prompt-config requires interactive mode",
@@ -4087,8 +4166,9 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 			// dialog/model-list fields are present on both hosts.
 			const next = await configureInteractively(
 				ctx as unknown as Parameters<typeof configureInteractively>[0],
-				loadConfig(ctx.cwd),
+				reloadEffective(ctx),
 				true,
+				ctx.scopedModels,
 			);
 			if (next) {
 				const saved = saveConfig(next);
@@ -4135,6 +4215,9 @@ export interface PickerItem {
 export interface PickerOptions {
 	/** Show a search line and filter as the user types. For long lists. */
 	search?: boolean;
+	/** Optional detail row and left/right adjustment for the highlighted item. */
+	status?: (value: string | undefined) => string;
+	adjust?: (value: string, direction: -1 | 1) => void;
 }
 
 type PickerTheme = {
@@ -4192,7 +4275,7 @@ export function createPicker(
 	theme: PickerTheme,
 	terminalRows: () => number,
 	done: (value: string | undefined) => void,
-	{ search = false }: PickerOptions = {},
+	{ search = false, status, adjust }: PickerOptions = {},
 ): PickerComponent {
 	const input = new Input();
 	input.focused = true;
@@ -4212,6 +4295,7 @@ export function createPicker(
 					filtered.findIndex((item) => item.value === initialValue),
 				);
 	};
+	const visibleRows = () => pickerVisibleRows(terminalRows() - (status ? 1 : 0));
 	const move = (delta: number, wrap: boolean) => {
 		if (filtered.length === 0) return;
 		const target = selected + delta;
@@ -4227,7 +4311,7 @@ export function createPicker(
 			input.focused = value;
 		},
 		render(width: number): string[] {
-			const visible = pickerVisibleRows(terminalRows());
+			const visible = visibleRows();
 			const start = Math.max(
 				0,
 				Math.min(
@@ -4260,10 +4344,14 @@ export function createPicker(
 					? theme.fg("muted", `  (${selected + 1}/${filtered.length})`)
 					: "",
 			);
+			if (status) {
+				lines.push(theme.fg("muted", truncateToWidth(status(filtered[selected]?.value), width)));
+			}
+			const hint = `${adjust ? "←→ effort • " : ""}${search ? PICKER_SEARCH_HINT : PICKER_HINT}`;
 			lines.push(
 				theme.fg(
 					"dim",
-					truncateToWidth(search ? PICKER_SEARCH_HINT : PICKER_HINT, width),
+					truncateToWidth(hint, width),
 				),
 				border,
 			);
@@ -4281,11 +4369,12 @@ export function createPicker(
 				if (item) done(item.value);
 			} else if (keys.matches(data, "tui.select.up")) move(-1, true);
 			else if (keys.matches(data, "tui.select.down")) move(1, true);
-			else if (keys.matches(data, "tui.select.pageUp"))
-				move(-pickerVisibleRows(terminalRows()), false);
-			else if (keys.matches(data, "tui.select.pageDown"))
-				move(pickerVisibleRows(terminalRows()), false);
-			else if (search) {
+			else if (keys.matches(data, "tui.select.pageUp")) move(-visibleRows(), false);
+			else if (keys.matches(data, "tui.select.pageDown")) move(visibleRows(), false);
+			else if (adjust && (matchesKey(data, "left") || matchesKey(data, "right"))) {
+				const item = filtered[selected];
+				if (item) adjust(item.value, matchesKey(data, "left") ? -1 : 1);
+			} else if (search) {
 				input.handleInput(data);
 				refilter();
 			}
@@ -4346,6 +4435,197 @@ export async function pickItem(
 	return items.find((item) => item.label === label)?.value;
 }
 
+export interface SuggestionPickerModel {
+	provider: string;
+	id: string;
+	name?: string;
+	reasoning?: boolean;
+	/** Pi's capability metadata; null explicitly excludes an effort. */
+	thinkingLevelMap?: Partial<Record<ThinkingLevel | "off", string | null>>;
+	/** OMP's equivalent explicit effort surface. */
+	thinking?: { efforts: readonly string[] };
+}
+
+export interface SuggestionPickerContext {
+	ui: PickerUi;
+	model?: SuggestionPickerModel;
+	modelRegistry: {
+		getAvailable(): SuggestionPickerModel[];
+		find?(provider: string, id: string): SuggestionPickerModel | undefined;
+	};
+}
+
+/** Mirror Pi's supported-level rules without importing a Pi-only runtime API. */
+export function suggestionEffortLevels(model?: SuggestionPickerModel): Array<ThinkingLevel | undefined> {
+	const levels = THINKING_OPTIONS.slice(1) as ThinkingLevel[];
+	if (model?.reasoning === false) return [undefined];
+	if (model && "thinking" in model) {
+		return [undefined, ...levels.filter((level) => model.thinking?.efforts.includes(level))];
+	}
+	// Missing metadata (older hosts, unresolved models) preserves the existing
+	// manual configuration surface rather than pretending to know capabilities.
+	if (model?.reasoning === undefined) return [undefined, ...levels];
+	return [undefined, ...levels.filter((level) => {
+		const mapped = model.thinkingLevelMap?.[level];
+		return mapped !== null && ((level !== "xhigh" && level !== "max") || mapped !== undefined);
+	})];
+}
+
+function selectedSuggestionModel(ctx: SuggestionPickerContext, current: NextPromptConfig): SuggestionPickerModel | undefined {
+	if (!current.model) return ctx.model;
+	return ctx.modelRegistry.find?.(current.model.provider, current.model.model)
+		?? ctx.modelRegistry.getAvailable().find((m) => m.provider === current.model!.provider && m.id === current.model!.model);
+}
+
+/** A single-setting picker; model default clears the explicit effort override. */
+export async function chooseSuggestionEffort(
+	ctx: SuggestionPickerContext,
+	current: NextPromptConfig,
+	tui = false,
+): Promise<Partial<NextPromptConfig> | undefined> {
+	const model = selectedSuggestionModel(ctx, current);
+	const levels = suggestionEffortLevels(model);
+	const items: PickerItem[] = levels.map((level) => ({ value: level ?? "default", label: level ?? THINKING_OPTIONS[0] }));
+	if (current.thinking !== undefined && !levels.includes(current.thinking)) {
+		items.push({ value: current.thinking, label: `${current.thinking} — saved, unsupported by this model` });
+	}
+	const label = current.model ? `${current.model.provider}/${current.model.model}`
+		: model ? `${model.provider}/${model.id}` : "current model";
+	const pick = await pickItem(ctx.ui, tui, `next-prompt: suggestion effort — ${label}`,
+		items, current.thinking ?? "default");
+	if (pick === undefined) return undefined;
+	return { thinking: pick === "default" ? undefined : pick as ThinkingLevel };
+}
+
+/**
+ * Local, best-effort popularity sample. Only called when opening a model picker,
+ * never on the typing/settle path. Bound both I/O and memory, ignore broken files,
+ * and retain only counts of model identities — no conversation content.
+ */
+export async function suggestionModelUsage(
+	models: readonly SuggestionPickerModel[],
+	sessionDir = join(getAgentDir(), "sessions"),
+): Promise<Map<string, number>> {
+	const counts = new Map(models.map((m) => [`${m.provider}/${m.id}`, 0]));
+	const files: string[] = [];
+	try {
+		const dirs = await readdir(sessionDir, { withFileTypes: true });
+		for (const dir of dirs) {
+			if (dir.isFile() && dir.name.endsWith(".jsonl")) files.push(join(sessionDir, dir.name));
+			if (!dir.isDirectory()) continue; // Do not follow symlinks.
+			try {
+				for (const file of await readdir(join(sessionDir, dir.name), { withFileTypes: true })) {
+					if (file.isFile() && file.name.endsWith(".jsonl")) files.push(join(sessionDir, dir.name, file.name));
+				}
+			} catch { /* A deleted or unreadable project should not block the picker. */ }
+		}
+	} catch { return counts; }
+	// Pi's filenames begin with ISO timestamps. Sort globally, not per project.
+	files.sort((a, b) => basename(b).localeCompare(basename(a)));
+	let remaining = 32 * 1024 * 1024;
+	for (const path of files.slice(0, 100)) {
+		if (remaining <= 0) break;
+		const stream = createReadStream(path, { end: Math.min(2 * 1024 * 1024, remaining) - 1 });
+		stream.on("data", (chunk) => { remaining -= chunk.length; });
+		const lines = createInterface({ input: stream, crlfDelay: Infinity });
+		let selected: string | undefined;
+		try {
+			for await (const line of lines) {
+				try {
+					const entry = JSON.parse(line);
+					if (entry.type === "model_change") {
+						selected = `${entry.provider}/${entry.modelId}`;
+					} else if (entry.type === "message" && entry.message?.role === "assistant") {
+						const message = entry.message;
+						const physical = `${message.provider}/${message.model}`;
+						// Virtual scoped models produce messages naming a physical
+						// model; attribute those responses to the selected route.
+						const key = selected && counts.has(selected) ? selected : physical;
+						if (counts.has(key)) counts.set(key, counts.get(key)! + 1);
+					}
+				} catch { /* Includes a partial final line at the byte cap. */ }
+			}
+		} catch { /* Session may be disappearing or unreadable. */ }
+		finally { lines.close(); stream.destroy(); }
+	}
+	return counts;
+}
+
+/** One screen for model + optional effort. Enter commits; Escape discards both. */
+export async function chooseSuggestionModel(
+	ctx: SuggestionPickerContext,
+	current: NextPromptConfig,
+	tui = false,
+	scoped?: readonly { model: SuggestionPickerModel }[],
+): Promise<Partial<NextPromptConfig> | undefined> {
+	const available = ctx.modelRegistry.getAvailable();
+	const scopedIds = new Set(scoped?.map(({ model }) => `${model.provider}/${model.id}`));
+	const scopeOrder = new Map(scoped?.map(({ model }, i) => [`${model.provider}/${model.id}`, i]));
+	const shortlist = scopedIds.size
+		? available.filter((m) => scopedIds.has(`${m.provider}/${m.id}`))
+		: available;
+	const counts = await suggestionModelUsage(shortlist);
+	const models = [...new Map(shortlist.map((m) => [`${m.provider}/${m.id}`, m])).values()];
+	models.sort((a, b) => {
+		const ak = `${a.provider}/${a.id}`, bk = `${b.provider}/${b.id}`;
+		return (counts.get(bk) ?? 0) - (counts.get(ak) ?? 0)
+			|| (scopeOrder.get(ak) ?? 0) - (scopeOrder.get(bk) ?? 0);
+	});
+	// Keep the saved choice visible even when it is outside scope or unavailable.
+	// Enter must not silently switch models just because the shortlist changed.
+	let saved = current.model && models.find((m) => m.provider === current.model!.provider && m.id === current.model!.model);
+	if (current.model && !saved) {
+		saved = available.find((m) => m.provider === current.model!.provider && m.id === current.model!.model)
+			?? { provider: current.model.provider, id: current.model.model, name: "unavailable — keep saved model" };
+		models.push(saved);
+	}
+	const follow = "(use current model)";
+	const label = saved ? formatModelOption(saved) : follow;
+	const modelByOption = new Map(models.map((model) => [formatModelOption(model), model]));
+	const effortDrafts = new Map<string, ThinkingLevel | undefined>();
+	const effortFor = (value: string) => effortDrafts.has(value) ? effortDrafts.get(value) : current.thinking;
+	const modelFor = (value: string) => value === follow ? ctx.model : modelByOption.get(value);
+	const pick = await pickItem(
+		ctx.ui,
+		tui,
+		`next-prompt: suggestion model — most-used ${scopedIds.size ? "scoped" : "available"} models`,
+		[follow, ...models.map(formatModelOption)].map((label) => ({ value: label, label })),
+		label,
+		{
+			search: true,
+			status(value) {
+				if (value === undefined) return "Effort: no model selected";
+				const model = modelFor(value);
+				const level = effortFor(value);
+				const supported = suggestionEffortLevels(model);
+				const note = !supported.includes(level) ? " (unsupported; ←→ to change)"
+					: supported.length === 1 ? " (no adjustable reasoning)"
+					: model?.reasoning === undefined ? " (capabilities unknown)" : "";
+				return `Effort: ${level ?? "model default"}${note}`;
+			},
+			adjust(value, direction) {
+				const levels = suggestionEffortLevels(modelFor(value));
+				const previous = effortFor(value);
+				const index = levels.indexOf(previous);
+				const nextIndex = index < 0 ? (direction > 0 ? 0 : levels.length - 1)
+					: (index + direction + levels.length) % levels.length;
+				const next = levels[nextIndex];
+				if (next !== previous) effortDrafts.set(value, next);
+			},
+		},
+	);
+	if (pick === undefined) return undefined;
+	const effortUpdate = effortDrafts.has(pick) ? { thinking: effortDrafts.get(pick) } : {};
+	if (pick === follow) return { model: undefined, ...effortUpdate };
+	const model = parseModelOption(pick);
+	if (!model) return undefined;
+	if (isOpencodeProvider(model.provider)) {
+		model.sessionId = current.model?.provider === model.provider && current.model.model === model.model
+			? current.model.sessionId ?? randomUUID() : randomUUID();
+	}
+	return { model, ...effortUpdate };
+}
+
 /**
  * Interactive config flow. Returns a partial NextPromptConfig to merge+save, or undefined
  * if the user cancelled at the first prompt. Pure-ish (reads models via ctx.modelRegistry;
@@ -4367,52 +4647,11 @@ export async function configureInteractively(
 	},
 	current: NextPromptConfig,
 	tui = false,
+	scoped?: readonly { model: SuggestionPickerModel }[],
 ): Promise<Partial<NextPromptConfig> | undefined> {
-	const update: Partial<NextPromptConfig> = {};
-
-	// 1. Suggestion model (picker over all available models, or "use current").
-	const available = ctx.modelRegistry.getAvailable();
-	const models = available.map((m) => formatModelOption(m));
-	const currentLabel = current.model
-		? formatModelOption({ ...current.model, id: current.model.model })
-		: "(use current model)";
-	// The saved model's label as the picker lists it (with the model's name),
-	// so the picker can open on it.
-	const savedModel = current.model
-		? available.find(
-				(m) =>
-					m.provider === current.model!.provider &&
-					m.id === current.model!.model,
-			)
-		: undefined;
-	const modelPick = await pickItem(
-		ctx.ui,
-		tui,
-		`next-prompt: suggestion model [${currentLabel}]`,
-		["(use current model)", ...models].map((label) => ({
-			value: label,
-			label,
-		})),
-		savedModel ? formatModelOption(savedModel) : "(use current model)",
-		{ search: true },
-	);
-	if (modelPick === undefined) return undefined;
-	if (modelPick === "(use current model)") update.model = undefined;
-	else {
-		const picked = parseModelOption(modelPick);
-		if (picked && isOpencodeProvider(picked.provider)) {
-			// OpenCode gateways need their own session id; keep the configured one
-			// when the picker returns the same model, otherwise mint a stable one
-			// so the choice survives restarts.
-			const keep =
-				current.model?.provider === picked.provider &&
-				current.model.model === picked.model
-					? current.model.sessionId
-					: undefined;
-			picked.sessionId = keep ?? randomUUID();
-		}
-		update.model = picked;
-	}
+	// The wizard and quick command share exactly the same model choices.
+	const update = await chooseSuggestionModel(ctx, current, tui, scoped);
+	if (!update) return undefined;
 
 	// 2. renderMode — ghost first (nicer, inline in the box), then widget (reliable
 	// below-editor line), then both.
@@ -4432,19 +4671,10 @@ export async function configureInteractively(
 	if (renderPick && renderPick !== currentRenderLabel)
 		update.renderMode = renderPick as RenderMode;
 
-	// 3. thinking level
-	const thinkPick = await pickItem(
-		ctx.ui,
-		tui,
-		`next-prompt: thinking level [${current.thinking ?? "(unset)"}]`,
-		THINKING_OPTIONS.map((label) => ({ value: label, label })),
-		current.thinking ?? THINKING_OPTIONS[0],
-	);
-	if (thinkPick && thinkPick !== (current.thinking ?? THINKING_OPTIONS[0]))
-		update.thinking =
-			thinkPick === THINKING_OPTIONS[0]
-				? undefined
-				: (thinkPick as ThinkingLevel);
+	// 3. Effort for the model just chosen. Keep any inline adjustment as the
+	// initial value, so Enter through the wizard cannot silently undo it.
+	const effort = await chooseSuggestionEffort(ctx, { ...current, ...update }, tui);
+	if (effort && effort.thinking !== current.thinking) update.thinking = effort.thinking;
 
 	// 4. acceptKey (free text)
 	const acceptPick = await ctx.ui.input(

@@ -188,12 +188,54 @@ Restart `pi` (or start a new session) after installing.
 
 ## Configure
 
-### Interactive: `/next-prompt-config`
+### Quick model and effort selection: `/next-prompt-model`
+
+Run `/next-prompt-model` (or `/next-prompt-config model`) to choose the
+suggestion model. Type to search. With a model highlighted, press Left/Right
+to cycle its reasoning effort; the current draft appears in the `Effort:` row.
+Enter saves the model and any effort adjustment together. Escape discards both.
+The picker opens on the saved choice and includes `(use current model)`.
+It uses your authenticated Pi scoped models, most-used first; with no scope,
+it falls back to available models. A saved model outside the scope stays visible
+so pressing Enter never silently changes it.
+
+Popularity is sampled locally from assistant-response model metadata in the
+latest 100 session files across projects. Scope order breaks ties. Reads are
+asynchronous and capped at 2 MiB per session and 32 MiB total; missing or broken
+history falls back to scope order. No transcript text is stored or sent for
+ranking, and history is read only when opening the picker.
+
+If you don't press Left/Right, only the global `model` setting changes. Effort
+choices follow Pi's `reasoning`/`thinkingLevelMap` metadata or OMP's explicit
+`thinking.efforts`. Unsupported levels aren't offered for new adjustments;
+a previously saved unsupported level stays visible and is marked as such.
+When metadata is missing, the row says `capabilities unknown` and retains the
+manual effort choices. Each highlighted model has its own temporary effort
+draft, so adjusting one model doesn't accidentally change another selection.
+
+Changes apply without reloading Pi, replacing your editor, or clearing your
+draft; old suggestions are discarded. Rendering, shortcuts, the main agent's
+model/effort, and cross-provider permissions stay untouched. Existing disclosure
+checks still apply, and a policy fallback is reported immediately. If a trusted
+project config overrides the global model or effort, the command warns and
+identifies the file to edit instead of claiming the choice applied.
+Suggestion errors include `/next-prompt-model` as the recovery command.
+
+### Effort alone: `/next-prompt-effort`
+
+Run `/next-prompt-effort` (or `/next-prompt-config effort`; `thinking` also works)
+to change only the suggestion effort, without reopening the model list or walking
+through other settings. Enter saves; Escape changes nothing. Pick
+`(unset — model default)` to remove the explicit `thinking` override; this uses
+the provider/model default, not necessarily reasoning off. Effort is the existing
+global `thinking` setting, not a separately persisted profile for each model.
+
+### Full walkthrough: `/next-prompt-config`
 
 Run the `/next-prompt-config` slash command for a guided walkthrough of
 **every configurable option except `systemPrompt`** (that one is config-file-only) —
-a model picker over all available models (type to search; the list scrolls inside
-a window sized to the terminal), render mode, thinking level, accept
+the same scoped, most-used-first model picker (type to search; the list scrolls
+inside a window sized to the terminal), render mode, thinking level, accept
 key, re-arm delay, transcript/recent-turn/suggestion caps, cross-provider
 disclosure, the diagnostic log, and auto-trigger. Every choice opens on its
 saved value and an empty answer keeps it, so pressing Enter through the whole
