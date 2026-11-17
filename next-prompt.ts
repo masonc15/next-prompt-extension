@@ -301,6 +301,8 @@ export interface BranchEntry {
 		isError?: boolean;
 		/** compactionSummary / branchSummary message text. */
 		summary?: unknown;
+		/** Custom (extension) messages: false = model context only, never shown. */
+		display?: boolean;
 	};
 	/** compaction / branch_summary entry text (session format). */
 	summary?: unknown;
@@ -1887,10 +1889,20 @@ export function sanitizeSuggestion(
 // Trigger decision
 // ---------------------------------------------------------------------------
 
+/**
+ * A hidden extension message (role "custom", display false) is context for the
+ * model, not a conversation turn: pi-goal, for one, appends a goal-contract
+ * message right after the assistant's final reply. The trigger looks past it.
+ */
+function isHiddenContextMessage(msg: NonNullable<BranchEntry["message"]>): boolean {
+	return msg.role === "custom" && msg.display === false;
+}
+
 /** `role/stopReason` of the last message, for the debug log (never content). */
 export function lastMessageLabel(branch: BranchEntry[]): string {
 	for (let i = branch.length - 1; i >= 0; i--) {
 		const msg = branch[i]!.type === "message" ? branch[i]!.message : undefined;
+		if (msg && isHiddenContextMessage(msg)) continue;
 		if (msg) return `${msg.role}/${(msg as { stopReason?: string }).stopReason ?? "-"}`;
 	}
 	return "none";
@@ -1907,10 +1919,12 @@ export function shouldTrigger(
 	// Find the last message entry; it must be a completed assistant message.
 	// An explicit key press also accepts an interrupted or failed reply: the
 	// user asked for a suggestion, so an Esc on the last turn shouldn't block it.
+	// Hidden extension messages after the reply are skipped.
 	for (let i = branch.length - 1; i >= 0; i--) {
 		const entry = branch[i]!;
 		if (entry.type === "message" && entry.message) {
 			const msg = entry.message;
+			if (isHiddenContextMessage(msg)) continue;
 			if (msg.role === "assistant" && (msg.stopReason === "stop" || manual))
 				return "compute";
 			return "skip";

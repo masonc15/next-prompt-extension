@@ -72,6 +72,7 @@ import {
 	saveConfig,
 	setOmpCompletionModuleForTests,
 	shouldTrigger,
+	lastMessageLabel,
 	suggestionCodePointCap,
 	tierFor,
 	suggestionMaxTokens,
@@ -1293,6 +1294,40 @@ describe("shouldTrigger", () => {
 	});
 	test("T49: has assistant stop, idle, editor empty → compute", () => {
 		expect(shouldTrigger([assistantEntry("a")], true, "")).toBe("compute");
+	});
+
+	// pi-goal appends a hidden goal-contract message right after the final
+	// reply; it must not block auto or manual suggestions.
+	const hiddenCustomEntry = (display: boolean): BranchEntry => ({
+		type: "message",
+		message: {
+			role: "custom",
+			content: "This Goal contract supersedes every earlier goal-contract message.",
+			display,
+		},
+	});
+	test("T125: hidden custom message after assistant stop → compute", () => {
+		const branch = [userEntry("q"), assistantEntry("a"), hiddenCustomEntry(false)];
+		expect(shouldTrigger(branch, true, "")).toBe("compute");
+		expect(shouldTrigger(branch, true, "", true)).toBe("compute");
+		expect(
+			shouldTrigger([...branch, hiddenCustomEntry(false)], true, ""),
+		).toBe("compute");
+		expect(lastMessageLabel(branch)).toBe("assistant/stop");
+	});
+	test("T126: hidden custom message does not unblock a non-stop or user turn", () => {
+		expect(
+			shouldTrigger([assistantEntry("a", "toolUse"), hiddenCustomEntry(false)], true, ""),
+		).toBe("skip");
+		expect(
+			shouldTrigger([userEntry("q"), hiddenCustomEntry(false)], true, "", true),
+		).toBe("skip");
+		expect(shouldTrigger([hiddenCustomEntry(false)], true, "")).toBe("skip");
+	});
+	test("T127: visible custom message after assistant stop still blocks", () => {
+		const branch = [assistantEntry("a"), hiddenCustomEntry(true)];
+		expect(shouldTrigger(branch, true, "")).toBe("skip");
+		expect(lastMessageLabel(branch)).toBe("custom/-");
 	});
 });
 
