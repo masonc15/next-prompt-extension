@@ -79,6 +79,8 @@ import {
 	SYSTEM_PROMPT,
 	MANUAL_REQUEST_ADDENDUM,
 	THINKING_OPTIONS,
+	errorDetail,
+	ERROR_DETAIL_MAX,
 	type BranchEntry,
 	type NextPromptConfig,
 	type OmpCompletionModule,
@@ -1975,6 +1977,7 @@ function makeFake(opts: {
 	completeResult?: {
 		content: Array<{ type: "text"; text: string }>;
 		stopReason: string;
+		errorMessage?: string;
 		usage?: { output?: number; reasoning?: number };
 	};
 	completeError?: Error;
@@ -7681,6 +7684,45 @@ describe("quick suggestion model selection", () => {
 		await fake.handlers.get("agent_settled")!({}, fake.ctx);
 		expect(fake.calls.notifies.at(-1)?.[0]).toContain("suggestion model error (openai/gpt)");
 		expect(fake.calls.notifies.at(-1)?.[0]).toContain("/next-prompt-model");
+	});
+
+	test("model errors include the provider's error text", async () => {
+		const errorMessage =
+			"Claude Code returned an error result: API Error: safeguards flagged this message.\nTry again.\n\nRequest ID: req_1";
+		const { fake } = await setup({ branch: [assistantEntry("reply")], completeResult: { content: [], stopReason: "error", errorMessage } });
+		await fake.handlers.get("agent_settled")!({}, fake.ctx);
+		const [message, type] = fake.calls.notifies.at(-1)!;
+		expect(message).toBe(
+			"next-prompt: suggestion model error (openai/gpt): API Error: safeguards flagged this message. Try again. — use /next-prompt-model to change it",
+		);
+		expect(type).toBe("warning");
+	});
+
+	test("a thrown completion reports its error message", async () => {
+		const { fake } = await setup({ branch: [assistantEntry("reply")], completeError: new Error("Your authentication token has expired") });
+		await fake.handlers.get("agent_settled")!({}, fake.ctx);
+		const [message, type] = fake.calls.notifies.at(-1)!;
+		expect(message).toContain("suggestion failed (openai/gpt): Your authentication token has expired — use /next-prompt-model");
+		expect(type).toBe("error");
+	});
+});
+
+describe("errorDetail", () => {
+	test("empty or missing text gives undefined", () => {
+		expect(errorDetail(undefined)).toBeUndefined();
+		expect(errorDetail("  \n ")).toBeUndefined();
+		expect(errorDetail("Claude Code returned an error result: ")).toBeUndefined();
+	});
+
+	test("long text is capped with an ellipsis", () => {
+		const out = errorDetail("x".repeat(500))!;
+		expect(out).toHaveLength(ERROR_DETAIL_MAX);
+		expect(out.endsWith("…")).toBe(true);
+	});
+
+	test("non-string values are stringified", () => {
+		expect(errorDetail(new Error("boom"))).toBe("boom");
+		expect(errorDetail(42)).toBe("42");
 	});
 });
 

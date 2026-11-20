@@ -3152,6 +3152,32 @@ interface NextPromptRef {
 let diagEnabled = false;
 let diagMaxBytes: number | undefined;
 
+// Wrapper prefixes that add nothing once the notice names the provider.
+const ERROR_PREFIXES = [/^Claude Code returned an error result:\s*/i];
+export const ERROR_DETAIL_MAX = 300;
+
+/**
+ * One readable line of a provider's error text for a notice: the first
+ * paragraph (multi-paragraph errors put the cause first and boilerplate,
+ * IDs and help links after), whitespace collapsed, capped at `max` chars.
+ * Returns undefined when there is nothing to show.
+ */
+export function errorDetail(raw: unknown, max: number = ERROR_DETAIL_MAX): string | undefined {
+	let text =
+		typeof raw === "string"
+			? raw
+			: raw instanceof Error
+				? raw.message
+				: raw == null
+					? ""
+					: String(raw);
+	text = text.trim();
+	for (const prefix of ERROR_PREFIXES) text = text.replace(prefix, "");
+	text = (text.split(/\n\s*\n/)[0] ?? "").replace(/\s+/g, " ").trim();
+	if (!text) return undefined;
+	return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
+}
+
 // Keeps an always-on debug log bounded: past the cap the file moves to
 // `<path>.1` (replacing the previous one), so at most ~2x the cap is on disk.
 export const DIAG_MAX_BYTES = 50 * 1024 * 1024;
@@ -3891,9 +3917,13 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 				serviceTier: effective.serviceTier,
 			});
 		} catch (err) {
-			diag("complete_error", { aborted: ac.signal.aborted, ms: elapsed(), ...timing });
+			diag("complete_error", { aborted: ac.signal.aborted, ms: elapsed(), ...timing, err: errorDetail(err, 2000) });
 			if (!ac.signal.aborted) {
-				ctx.ui.notify("next-prompt: suggestion failed — use /next-prompt-model to change the suggestion model", "error");
+				const detail = errorDetail(err);
+				ctx.ui.notify(
+					`next-prompt: suggestion failed (${resolved.model.provider}/${resolved.model.id})${detail ? `: ${detail}` : ""} — use /next-prompt-model to change the suggestion model`,
+					"error",
+				);
 			}
 			return;
 		} finally {
@@ -3917,7 +3947,11 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 
 		if (resp.stopReason !== "stop") {
 			if (resp.stopReason === "error") {
-				ctx.ui.notify(`next-prompt: suggestion model error (${resolved.model.provider}/${resolved.model.id}) — use /next-prompt-model to change it`, "warning");
+				const detail = errorDetail(resp.errorMessage);
+				ctx.ui.notify(
+					`next-prompt: suggestion model error (${resolved.model.provider}/${resolved.model.id})${detail ? `: ${detail}` : ""} — use /next-prompt-model to change it`,
+					"warning",
+				);
 			} else if (resp.stopReason === "length") {
 				// A length stop means the completion budget ran out before an
 				// instruction was written. Two distinct live causes (measured
