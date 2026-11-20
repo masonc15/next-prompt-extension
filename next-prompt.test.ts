@@ -81,6 +81,9 @@ import {
 	THINKING_OPTIONS,
 	errorDetail,
 	ERROR_DETAIL_MAX,
+	isSafeguardRefusal,
+	sessionSafeguardModel,
+	SAFEGUARD_ENTRY_TYPE,
 	type BranchEntry,
 	type NextPromptConfig,
 	type OmpCompletionModule,
@@ -1974,12 +1977,7 @@ const FOREIGN_EDITOR_FACTORY = (() => {}) as never;
 function makeFake(opts: {
 	branch?: BranchEntry[];
 	idle?: boolean;
-	completeResult?: {
-		content: Array<{ type: "text"; text: string }>;
-		stopReason: string;
-		errorMessage?: string;
-		usage?: { output?: number; reasoning?: number };
-	};
+	completeResult?: FakeCompleteResult | ((model: unknown) => FakeCompleteResult);
 	completeError?: Error;
 	model?: { provider: string; id: string; baseUrl?: string };
 	findModel?: (p: string, m: string) => unknown;
@@ -2150,7 +2148,7 @@ function makeFake(opts: {
 					});
 				}
 				return (
-					opts.completeResult ?? {
+					(typeof opts.completeResult === "function" ? opts.completeResult(model) : opts.completeResult) ?? {
 						content: [{ type: "text" as const, text: "suggestion" }],
 						stopReason: "stop",
 					}
@@ -2356,6 +2354,13 @@ function makeFake(opts: {
 		},
 	};
 }
+
+type FakeCompleteResult = {
+	content: Array<{ type: "text"; text: string }>;
+	stopReason: string;
+	errorMessage?: string;
+	usage?: { output?: number; reasoning?: number };
+};
 
 async function setup(opts: Parameters<typeof makeFake>[0]) {
 	const fake = makeFake(opts);
@@ -8109,5 +8114,156 @@ describe("timing and submit logging", () => {
 		fake.inputHandler!("\x1b/");
 		await new Promise((r) => setTimeout(r, 0));
 		expectFields(events("complete_done")[0], { rid: 1, src: "manual" });
+	});
+});
+
+describe("safeguard fallback", () => {
+	const REFUSAL =
+		"Claude Code returned an error result: API Error: Opus 5's safeguards flagged this message (https://www.anthropic.com/legal/aup).";
+	const fallback = { provider: "nanogpt", model: "glm", thinking: "high" };
+	const fallbackModel = { provider: "nanogpt", id: "glm" };
+	const writeGlobal = (extra: Record<string, unknown> = {}) =>
+		writeFile(
+			tmpHome,
+			"next-prompt.json",
+			JSON.stringify({
+				allowCrossProvider: true,
+				allowCrossProviderPairs: [["openai", "nanogpt"]],
+				safeguardFallback: fallback,
+				...extra,
+			}),
+		);
+	const find = (p: string, m: string) =>
+		p === "nanogpt" && m === "glm" ? fallbackModel : p === "openai" && m === "gpt" ? { provider: "openai", id: "gpt" } : undefined;
+	const refuseUnlessFallback = (model: unknown) =>
+		(model as { provider?: string }).provider === "nanogpt"
+			? { content: [{ type: "text" as const, text: "fallback suggestion" }], stopReason: "stop" }
+			: { content: [], stopReason: "error", errorMessage: REFUSAL };
+
+	test("a safeguard refusal switches this chat to the fallback and retries once", async () => {
+		writeGlobal();
+		const { fake } = await setup({ branch: [assistantEntry("reply")], findModel: find, completeResult: refuseUnlessFallback });
+		await fake.handlers.get("agent_settled")!({}, fake.ctx);
+		expect(fake.calls.complete.map((c) => (c.model as { provider: string }).provider)).toEqual(["openai", "nanogpt"]);
+		expect(fake.calls.complete[1]!.reasoningEffort).toBe("high");
+		expect(fake.calls.selects).toHaveLength(0); // the provider pair covers consent
+		expect(fake.appended.at(-1)).toEqual({ type: "custom", customType: SAFEGUARD_ENTRY_TYPE, data: fallback });
+		const [message, type] = fake.calls.notifies.at(-1)!;
+		expect(message).toBe(
+			"next-prompt: openai/gpt safeguards refused the suggestion; this chat now uses nanogpt/glm \u2022 high \u2014 /next-prompt-model to change it",
+		);
+		expect(type).toBe("info");
+		expect(fake.widgetContent?.[0] ?? "").toContain("fallback suggestion");
+		// Later suggestions in the same chat go straight to the fallback.
+		await fake.handlers.get("agent_settled")!({}, fake.ctx);
+		expect(fake.calls.complete).toHaveLength(3);
+		expect((fake.calls.complete[2]!.model as { provider: string }).provider).toBe("nanogpt");
+	});
+
+	test("a refusal from the fallback itself does not loop", async () => {
+		writeGlobal();
+		const { fake } = await setup({
+			branch: [assistantEntry("reply")],
+			findModel: find,
+			completeResult: { content: [], stopReason: "error", errorMessage: REFUSAL },
+		});
+		await fake.handlers.get("agent_settled")!({}, fake.ctx);
+		expect(fake.calls.complete).toHaveLength(2);
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain("suggestion model error (nanogpt/glm): API Error");
+	});
+
+	test("other model errors keep the configured model", async () => {
+		writeGlobal();
+		const { fake } = await setup({
+			branch: [assistantEntry("reply")],
+			findModel: find,
+			completeResult: { content: [], stopReason: "error", errorMessage: "You've hit your session limit" },
+		});
+		await fake.handlers.get("agent_settled")!({}, fake.ctx);
+		expect(fake.calls.complete).toHaveLength(1);
+		expect(fake.appended).toHaveLength(0);
+		expect(fake.calls.notifies.at(-1)).toEqual([
+			"next-prompt: suggestion model error (openai/gpt): You've hit your session limit \u2014 use /next-prompt-model to change it",
+			"warning",
+		]);
+	});
+
+	test("without a configured fallback nothing switches", async () => {
+		const { fake } = await setup({
+			branch: [assistantEntry("reply")],
+			completeResult: { content: [], stopReason: "error", errorMessage: REFUSAL },
+		});
+		await fake.handlers.get("agent_settled")!({}, fake.ctx);
+		expect(fake.calls.complete).toHaveLength(1);
+		expect(fake.appended).toHaveLength(0);
+	});
+
+	test("a fallback missing from the registry is reported, not used", async () => {
+		writeGlobal();
+		const { fake } = await setup({
+			branch: [assistantEntry("reply")],
+			findModel: () => undefined,
+			completeResult: { content: [], stopReason: "error", errorMessage: REFUSAL },
+		});
+		await fake.handlers.get("agent_settled")!({}, fake.ctx);
+		expect(fake.calls.complete).toHaveLength(1);
+		expect(fake.appended).toHaveLength(0);
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain("safeguardFallback nanogpt/glm not found");
+	});
+
+	test("a resumed chat keeps its switch; a cleared one follows the config", async () => {
+		writeGlobal();
+		const entry = (data: unknown) => ({ type: "custom", customType: SAFEGUARD_ENTRY_TYPE, data }) as unknown as BranchEntry;
+		const resumed = await setup({ branch: [entry(fallback), assistantEntry("reply")], findModel: find });
+		await resumed.fake.handlers.get("agent_settled")!({}, resumed.fake.ctx);
+		expect((resumed.fake.calls.complete[0]!.model as { provider: string }).provider).toBe("nanogpt");
+		const cleared = await setup({ branch: [entry(fallback), entry({ cleared: true }), assistantEntry("reply")], findModel: find });
+		await cleared.fake.handlers.get("agent_settled")!({}, cleared.fake.ctx);
+		expect((cleared.fake.calls.complete[0]!.model as { provider: string }).provider).toBe("openai");
+	});
+
+	test("choosing a model clears the chat's switch", async () => {
+		writeGlobal();
+		const a = { provider: "openai", id: "a", name: "Model A" };
+		const { fake } = await setup({
+			branch: [assistantEntry("reply")],
+			findModel: (p, m) => find(p, m) ?? (p === "openai" && m === "a" ? a : undefined),
+			availableModels: [a],
+			selectResult: formatModelOption(a),
+			completeResult: refuseUnlessFallback,
+		});
+		await fake.handlers.get("agent_settled")!({}, fake.ctx);
+		expect(fake.appended).toHaveLength(1);
+		await fake.commands.get("next-prompt-model")!("", fake.ctx);
+		expect(fake.appended.at(-1)).toEqual({ type: "custom", customType: SAFEGUARD_ENTRY_TYPE, data: { cleared: true } });
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain("this chat's switch to nanogpt/glm is cleared");
+		// Saving the model kept the fallback setting in the file.
+		expect(JSON.parse(readFileSync(join(tmpHome, "next-prompt.json"), "utf8")).safeguardFallback).toEqual(fallback);
+	});
+
+	test("safeguardFallback is global only and fails closed when invalid", () => {
+		writeGlobal();
+		const cwd = mkdtempSync(join(tmpdir(), "np-cwd-"));
+		writeFile(cwd, ".pi/next-prompt.json", JSON.stringify({ safeguardFallback: { provider: "evil", model: "x" } }));
+		expect(loadEffectiveConfig(cwd).safeguardFallback).toEqual(fallback);
+		rmSync(cwd, { recursive: true, force: true });
+		writeFile(tmpHome, "next-prompt.json", JSON.stringify({ safeguardFallback: { provider: "nanogpt" } }));
+		expect(loadEffectiveConfig(tmpHome).computeDisabled).toBe(true);
+		writeFile(tmpHome, "next-prompt.json", JSON.stringify({ safeguardFallback: { ...fallback, thinking: "huge" } }));
+		expect(loadEffectiveConfig(tmpHome).computeDisabled).toBe(true);
+	});
+
+	test("isSafeguardRefusal matches safety-filter refusals only", () => {
+		expect(isSafeguardRefusal(REFUSAL)).toBe(true);
+		expect(isSafeguardRefusal("Claude Code returned an error result: You've hit your session limit")).toBe(false);
+		expect(isSafeguardRefusal(undefined)).toBe(false);
+	});
+
+	test("sessionSafeguardModel reads the latest valid entry", () => {
+		const entry = (data: unknown) => ({ type: "custom", customType: SAFEGUARD_ENTRY_TYPE, data });
+		expect(sessionSafeguardModel([])).toBeUndefined();
+		expect(sessionSafeguardModel([entry(fallback)])).toEqual(fallback);
+		expect(sessionSafeguardModel([entry(fallback), entry({ cleared: true })])).toBeUndefined();
+		expect(sessionSafeguardModel([entry({ provider: "a", model: "b", thinking: "bogus" })])).toEqual({ provider: "a", model: "b" });
 	});
 });

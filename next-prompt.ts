@@ -143,6 +143,13 @@ export type ThinkingLevel =
 	| "xhigh"
 	| "max";
 
+/** A suggestion model chosen for one chat, overriding the config's model and thinking. */
+export interface SessionModel {
+	provider: string;
+	model: string;
+	thinking?: ThinkingLevel;
+}
+
 export interface NextPromptConfig {
 	model?: NextPromptModelConfig;
 	/**
@@ -231,6 +238,16 @@ export interface NextPromptConfig {
 	 * invalidate a pair grant.
 	 */
 	allowCrossProviderPairs?: Array<[string, string]>;
+	/**
+	 * Model a chat switches its suggestions to when the suggestion model
+	 * refuses a request through a safety filter (Claude's "safeguards flagged
+	 * this message"). The switch applies to that chat only, is saved in its
+	 * session, and the refused suggestion is retried once on the new model.
+	 * Choosing a model or effort with /next-prompt-model or /next-prompt-effort
+	 * clears it. Global config only: a project file must not pick where the
+	 * transcript goes. The usual cross-provider consent still applies.
+	 */
+	safeguardFallback?: SessionModel;
 	/** Delay (ms) before re-arming the last suggestion after the user deletes back to empty. Default 2000. */
 	rearmDelayMs?: number;
 	/**
@@ -546,6 +563,7 @@ export function loadConfigDetailed(
 	if (systemPromptFileError) console.warn(`next-prompt: ${systemPromptFileError}`);
 	const merged: NextPromptConfig = { ...globalCfg, ...projectCfg };
 	merged.allowCrossProviderPairs = globalCfg.allowCrossProviderPairs;
+	merged.safeguardFallback = globalCfg.safeguardFallback;
 	if (globalCfg.allowCrossProvider === false) {
 		merged.allowCrossProvider = false;
 	}
@@ -692,6 +710,28 @@ function parseConfig(text: string): {
 				if (!Array.isArray(value) || !value.every(isValidPair))
 					failPrivacy("must be an array of [from, to] provider pairs");
 				else cfg.allowCrossProviderPairs = value as Array<[string, string]>;
+				break;
+			}
+			case "safeguardFallback": {
+				const f = value as Partial<Record<keyof SessionModel, unknown>> | null;
+				if (
+					f === null ||
+					typeof f !== "object" ||
+					Array.isArray(f) ||
+					typeof f.provider !== "string" ||
+					f.provider.length === 0 ||
+					typeof f.model !== "string" ||
+					f.model.length === 0 ||
+					(f.thinking !== undefined &&
+						(typeof f.thinking !== "string" || !THINKING_LEVELS.includes(f.thinking)))
+				)
+					failPrivacy("must be { provider, model, thinking? }");
+				else
+					cfg.safeguardFallback = {
+						provider: f.provider,
+						model: f.model,
+						...(f.thinking !== undefined ? { thinking: f.thinking as ThinkingLevel } : {}),
+					};
 				break;
 			}
 			case "maxTranscriptChars":
@@ -894,6 +934,57 @@ export function sessionAutoTrigger(branch: readonly unknown[]): boolean | undefi
 			return e.data.autoTrigger;
 	}
 	return undefined;
+}
+
+export const SAFEGUARD_ENTRY_TYPE = "next-prompt-safeguard-fallback";
+
+/**
+ * The chat's safeguard-fallback model: the latest entry on the current
+ * branch, or undefined when the chat never switched or the switch was
+ * cleared (`{ cleared: true }`).
+ */
+export function sessionSafeguardModel(branch: readonly unknown[]): SessionModel | undefined {
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const e = branch[i] as
+			| { type?: unknown; customType?: unknown; data?: Record<string, unknown> }
+			| undefined;
+		if (e?.type !== "custom" || e.customType !== SAFEGUARD_ENTRY_TYPE) continue;
+		const d = e.data;
+		if (
+			typeof d?.provider === "string" &&
+			d.provider.length > 0 &&
+			typeof d.model === "string" &&
+			d.model.length > 0
+		)
+			return {
+				provider: d.provider,
+				model: d.model,
+				...(typeof d.thinking === "string" && THINKING_LEVELS.includes(d.thinking)
+					? { thinking: d.thinking as ThinkingLevel }
+					: {}),
+			};
+		return undefined;
+	}
+	return undefined;
+}
+
+/** A provider's safety-filter refusal, as opposed to an outage or limit. */
+export function isSafeguardRefusal(errorMessage: unknown): boolean {
+	return (
+		typeof errorMessage === "string" &&
+		(/safeguards? (have )?flagged/i.test(errorMessage) ||
+			/anthropic\.com\/legal\/aup/i.test(errorMessage))
+	);
+}
+
+/** The config with this chat's model, when it has one, in place of the configured one. */
+export function withSessionModel<T extends NextPromptConfig>(cfg: T, session: SessionModel | undefined): T {
+	if (!session) return cfg;
+	return {
+		...cfg,
+		model: { provider: session.provider, model: session.model },
+		thinking: session.thinking ?? cfg.thinking,
+	};
 }
 
 /** One suggestion request, as tagged on its log events. */
@@ -3237,6 +3328,8 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 	let requestCount = 0;
 	// This chat's own auto-trigger toggle; undefined follows the config.
 	let sessionToggle: boolean | undefined;
+	// This chat's safeguard-fallback model; undefined follows the config.
+	let sessionModel: SessionModel | undefined;
 
 	// Boundary: register lifecycle events and the config command through a
 	// structural API view so the host-specific event names typecheck under
@@ -3383,6 +3476,23 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 		} catch {
 			sessionToggle = undefined;
 		}
+		try {
+			sessionModel = sessionSafeguardModel(ctx.sessionManager.getBranch());
+		} catch {
+			sessionModel = undefined;
+		}
+	}
+
+	// Point this chat's suggestions at another model (or back to the config
+	// with undefined), saved in the session so a resume keeps it.
+	function setSessionModel(next: SessionModel | undefined): void {
+		sessionModel = next;
+		try {
+			api.appendEntry?.(SAFEGUARD_ENTRY_TYPE, next ?? { cleared: true });
+		} catch (err) {
+			// Still applies for the rest of this run; only resume loses it.
+			diag("session_model_save_error", { err: String(err).slice(0, 160) });
+		}
 	}
 
 	// Footer glyph for autoTrigger. Hidden when suggestions are disabled, so
@@ -3446,6 +3556,7 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 		deniedConsents.clear();
 		sessionGrants.clear();
 		sessionToggle = undefined;
+		sessionModel = undefined;
 
 		// F-03: no interactive UI => no invisible suggestion work in headless
 		// modes (Pi `mode !== "tui"`, OMP `hasUI !== true`).
@@ -3692,6 +3803,7 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 		regeneratedFrom = "",
 	): Promise<void> {
 		if (!ref.state || !effective) return;
+		const cfg = withSessionModel(effective, sessionModel);
 		const state = ref.state;
 		ref.inflight?.abort();
 		const ac = new AbortController();
@@ -3723,18 +3835,18 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 				// signal — the idle check would always fail there.
 				host === "omp" ? true : ctx.isIdle(),
 				ctx.ui.getEditorText(),
-				manual && effective.manualAfterInterrupt !== false,
+				manual && cfg.manualAfterInterrupt !== false,
 			) !== "compute"
 		) {
 			diag("skip", { why: "last_message", last: lastMessageLabel(sourceEntries) });
 			return;
 		}
-		const resolved = resolveSuggestionModel(ctx, effective, notifiedFallback);
+		const resolved = resolveSuggestionModel(ctx, cfg, notifiedFallback);
 		if (!resolved.model) {
 			diag("skip", { why: "no_model" });
 			return;
 		}
-		const transcript = buildTranscript(sourceEntries, effective);
+		const transcript = buildTranscript(sourceEntries, cfg);
 		// An empty normalized context has nothing to predict from — never
 		// call the model (Q3).
 		if (!transcript.trim()) {
@@ -3748,8 +3860,8 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 		const timing = {
 			...request,
 			model: `${resolved.model.provider}/${resolved.model.id}`,
-			thinking: effective.thinking,
-			tier: tierFor(resolved.model, effective.serviceTier),
+			thinking: cfg.thinking,
+			tier: tierFor(resolved.model, cfg.serviceTier),
 		};
 		diag("compute_go", {
 			rid: request.rid,
@@ -3774,7 +3886,7 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 			const toProvider = resolved.model.provider ?? "";
 			if (
 				!pairAllowed(
-					effective.allowCrossProviderPairs,
+					cfg.allowCrossProviderPairs,
 					fromProvider,
 					toProvider,
 				) &&
@@ -3839,7 +3951,7 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 					// Persist the directional provider pair in the global config.
 					const updated = saveConfig({
 						allowCrossProviderPairs: [
-							...(effective.allowCrossProviderPairs ?? []),
+							...(cfg.allowCrossProviderPairs ?? []),
 							[fromProvider, toProvider],
 						],
 					});
@@ -3890,7 +4002,7 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 		// Boundary: OMP's `Context.systemPrompt` is `string[]` (system-prompt
 		// lines), Pi's is a single `string`. Both hosts accept the same prompt
 		// text — OMP just wants it as an array. The cast is confined here.
-		const basePrompt = effective.systemPrompt ?? SYSTEM_PROMPT;
+		const basePrompt = cfg.systemPrompt ?? SYSTEM_PROMPT;
 		const systemPrompt = manual ? `${basePrompt}\n\n${MANUAL_REQUEST_ADDENDUM}` : basePrompt;
 		const context = {
 			systemPrompt: host === "omp" ? [systemPrompt] : systemPrompt,
@@ -3902,7 +4014,7 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 		// Only requests the user asked for (accept-key trigger, regenerate,
 		// redo) get the spinner; the automatic one after a response stays
 		// silent so the suggestion never announces itself.
-		const spinnerMode = effective.spinner ?? "manual";
+		const spinnerMode = cfg.spinner ?? "manual";
 		if (spinnerMode === "always" || (spinnerMode === "manual" && manual))
 			startSpinner(state);
 		// Timed around the model call only, after any consent dialog.
@@ -3911,10 +4023,10 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 		try {
 			resp = await completeSuggestion(host, ctx, resolved.model, context, {
 				signal: ac.signal,
-				reasoning: effective.thinking,
-				maxTokens: suggestionMaxTokens(effective),
-				opencodeSessionId: effective.model?.sessionId,
-				serviceTier: effective.serviceTier,
+				reasoning: cfg.thinking,
+				maxTokens: suggestionMaxTokens(cfg),
+				opencodeSessionId: cfg.model?.sessionId,
+				serviceTier: cfg.serviceTier,
 			});
 		} catch (err) {
 			diag("complete_error", { aborted: ac.signal.aborted, ms: elapsed(), ...timing, err: errorDetail(err, 2000) });
@@ -3948,6 +4060,33 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 		if (resp.stopReason !== "stop") {
 			if (resp.stopReason === "error") {
 				const detail = errorDetail(resp.errorMessage);
+				const fallback = cfg.safeguardFallback;
+				if (
+					fallback &&
+					isSafeguardRefusal(resp.errorMessage) &&
+					!(resolved.model.provider === fallback.provider && resolved.model.id === fallback.model)
+				) {
+					const to = `${fallback.provider}/${fallback.model}${fallback.thinking ? ` • ${fallback.thinking}` : ""}`;
+					if (ctx.modelRegistry.find(fallback.provider, fallback.model)) {
+						setSessionModel({ ...fallback });
+						diag("safeguard_fallback", { ...request, from: timing.model, to });
+						ctx.ui.notify(
+							`next-prompt: ${resolved.model.provider}/${resolved.model.id} safeguards refused the suggestion; this chat now uses ${to} — /next-prompt-model to change it`,
+							"info",
+						);
+						// Retry once on the new model. It can't switch again: a refusal
+						// from the fallback itself fails the model check above.
+						if (ref.state === state)
+							await maybeCompute(ctx, externalMessages, manual, regeneratedFrom);
+						return;
+					}
+					diag("safeguard_fallback_missing", { ...request, to });
+					ctx.ui.notify(
+						`next-prompt: suggestion model error (${resolved.model.provider}/${resolved.model.id})${detail ? `: ${detail}` : ""} — safeguardFallback ${fallback.provider}/${fallback.model} not found; use /next-prompt-model to change it`,
+						"warning",
+					);
+					return;
+				}
 				ctx.ui.notify(
 					`next-prompt: suggestion model error (${resolved.model.provider}/${resolved.model.id})${detail ? `: ${detail}` : ""} — use /next-prompt-model to change it`,
 					"warning",
@@ -3960,7 +4099,7 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 				// low. Report the actual usage instead of guessing a cause, and
 				// never advise a thinking level (the live config may already be
 				// at the floor, where that advice is a no-op). Surface once.
-				const cap = suggestionMaxTokens(effective);
+				const cap = suggestionMaxTokens(cfg);
 				const out = resp.usage?.output ?? 0;
 				// Boundary: Pi's Usage reports reasoning tokens; OMP's pinned
 				// pi-ai Usage type does not have the field. Cast is confined
@@ -3982,7 +4121,7 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 			.filter((c): c is { type: "text"; text: string } => c.type === "text")
 			.map((c) => c.text)
 			.join("\n");
-		const clean = sanitizeSuggestion(raw, effective);
+		const clean = sanitizeSuggestion(raw, cfg);
 		diag("sanitize", { rawLen: raw.length, cleanLen: clean.length });
 		// Ghost ownership re-acquire (live-observed 2026-09-09): after our
 		// session-start install, another extension can still replace the
@@ -4007,7 +4146,7 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 			if (ref.state === state) {
 				showSuggestion(state, clean, generation, host === "pi", request);
 				if (
-					effective.sameSuggestionNotice !== false &&
+					cfg.sameSuggestionNotice !== false &&
 					regeneratedFrom &&
 					clean.trim().toLowerCase() === regeneratedFrom.trim().toLowerCase()
 				) {
@@ -4155,6 +4294,12 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 		reset();
 		notifiedFallback.value = false;
 		shownDiagnostics.clear();
+		// An explicit choice takes this chat off its safeguard fallback.
+		const clearedFallback = sessionModel;
+		if (clearedFallback) setSessionModel(undefined);
+		const clearedNote = clearedFallback
+			? ` (this chat's switch to ${clearedFallback.provider}/${clearedFallback.model} is cleared)`
+			: "";
 		const applied = reloadEffective(ctx);
 		syncAutoTriggerStatus(ctx);
 		const chosen = next.model;
@@ -4173,9 +4318,10 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 		const label = chosen ? `${chosen.provider}/${chosen.model}` : "the current model";
 		const effortLabel = next.thinking ?? "model default";
 		ctx.ui.notify(
-			setting === "effort"
+			(setting === "effort"
 				? `next-prompt: suggestion effort saved — ${effortLabel}`
-				: `next-prompt: suggestion model saved — ${label}${"thinking" in next ? ` • effort: ${effortLabel}` : ""}`,
+				: `next-prompt: suggestion model saved — ${label}${"thinking" in next ? ` • effort: ${effortLabel}` : ""}`)
+				+ clearedNote,
 			"info",
 		);
 		// Surface an existing privacy-policy fallback now rather than promising
