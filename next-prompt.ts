@@ -2131,9 +2131,10 @@ export function overlayGhost(
 	const line = result[cursorLineIdx]!;
 
 	// The cursor is: <before><CURSOR_MARKER><cursor block or glyph><rest>
-	// Locate the insertion point: Pi's reverse-video cursor block ends at the
-	// first \x1b[0m after the marker; OMP's plain theme glyph has no block, so
-	// skip one glyph after the marker instead.
+	// Locate the insertion point. Pi >= 1.4 wraps the drawn cursor in APC
+	// markers (`\x1b_pi:fc\x07…\x1b_pi:/fc\x07`) that the TUI resolves later;
+	// older Pi draws a reverse-video block ending at the first \x1b[0m; OMP's
+	// plain theme glyph has neither, so skip one glyph after the marker.
 	const markerIdx = line.indexOf(CURSOR_MARKER);
 	if (markerIdx === -1) return lines; // defensive (already checked)
 	const cursorBlockEnd = line.indexOf(
@@ -2196,6 +2197,8 @@ function stripAnsi(s: string): string {
 	return s
 		.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "")
 		.replace(/\x1b[2-]m/g, "")
+		// APC strings: the cursor marker and Pi's fake-cursor markers.
+		.replace(/\x1b_[^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
 		.replace(CURSOR_MARKER, "");
 }
 
