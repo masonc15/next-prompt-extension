@@ -3360,11 +3360,15 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 		): void;
 	};
 
-	function reset(): void {
+	function abortInflight(): void {
 		ref.inflight?.abort();
 		ref.inflight = undefined;
 		ref.computing = false;
 		stopSpinner(ref.state);
+	}
+
+	function reset(): void {
+		abortInflight();
 		clearSuggestion(ref.state);
 	}
 
@@ -3632,13 +3636,7 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 			spinnerTimer: undefined,
 			fallbackToWidget: undefined,
 			ghostBuiltUnder: undefined,
-			abortInflight: () => {
-				ref.inflight?.abort();
-				ref.inflight = undefined;
-				// Input cancels the request; drop the spinner now rather than
-				// when the aborted call settles.
-				stopSpinner(state);
-			},
+			abortInflight,
 			isComputing: () => ref.computing,
 		};
 		ref.state = state;
@@ -3808,7 +3806,7 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 		if (!ref.state || !effective) return;
 		const cfg = withSessionModel(effective, sessionModel);
 		const state = ref.state;
-		ref.inflight?.abort();
+		abortInflight();
 		const ac = new AbortController();
 		ref.inflight = ac;
 		const generation = state.inputGeneration;
@@ -4042,8 +4040,11 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 			}
 			return;
 		} finally {
-			ref.computing = false;
-			stopSpinner(state);
+			if (ref.inflight === ac) {
+				ref.inflight = undefined;
+				ref.computing = false;
+				stopSpinner(state);
+			}
 		}
 		diag("complete_done", {
 			ms: elapsed(),
@@ -4173,7 +4174,6 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 				"warning",
 			);
 		}
-		if (ref.inflight === ac) ref.inflight = undefined;
 	}
 
 	/**
