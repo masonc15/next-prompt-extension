@@ -190,7 +190,7 @@ export interface NextPromptConfig {
 	 * suggestion left unedited; "none" = only works on an empty box.
 	 */
 	regenerateClearsText?: RegenerateClearsText;
-	/** Notify when a regenerate returns the same suggestion. Defaults to true. */
+	/** Notify when a manual request can't find a different suggestion. Defaults to true. */
 	sameSuggestionNotice?: boolean;
 	/**
 	 * Let key-press suggestions run after an interrupted or failed reply.
@@ -1976,6 +1976,12 @@ export function sanitizeSuggestion(
 	return "";
 }
 
+/** Compare the actual display text, ignoring cosmetic changes but keeping code symbols. */
+function suggestionKey(text: string): string {
+	const compact = text.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
+	return compact.replace(/[.!?…]+$/u, "").trimEnd() || compact;
+}
+
 // ---------------------------------------------------------------------------
 // Trigger decision
 // ---------------------------------------------------------------------------
@@ -2209,6 +2215,8 @@ function stripAnsi(s: string): string {
 export interface SuggestionState {
 	suggestion: string;
 	lastSuggestion: string;
+	/** Unlike the re-arm cache, this survives turn resets but not a session change. */
+	lastShownKey?: string;
 	/** Request that produced `lastSuggestion`, for joining log events. */
 	shownRequest?: SuggestionRequest;
 	/** The suggestion last accepted into the editor, until the next submit. */
@@ -2230,12 +2238,6 @@ export interface SuggestionState {
 	setEditorText: (text: string) => void;
 	publishWidget: (content: string[] | undefined) => void;
 	renderGhost: (() => void) | undefined;
-	/**
-	 * The suggestion a regenerate replaced, so an identical result can be
-	 * flagged (the user could not otherwise tell it was regenerated); "" when
-	 * the current request is not a regenerate.
-	 */
-	regenerateFrom: string;
 	redoKey: string;
 	regenerateClearsText: RegenerateClearsText;
 	/** Draft the latest regenerate cleared, until undo restores it or other input. */
@@ -2406,6 +2408,7 @@ function showSuggestion(
 	}
 	state.suggestion = text;
 	state.lastSuggestion = text;
+	state.lastShownKey = suggestionKey(text);
 	if (request) state.shownRequest = request;
 	clearRearmTimer(state);
 	clearRearmCheckTimer(state);
@@ -2633,7 +2636,6 @@ function makeInputHandler(
 				showing: Boolean(state.suggestion),
 				cleared: editorTextBefore.length,
 			});
-			state.regenerateFrom = state.suggestion || state.lastSuggestion;
 			state.regenCleared = editorTextBefore;
 			state.redo = undefined;
 			dismissSuggestion(state);
@@ -2669,7 +2671,6 @@ function makeInputHandler(
 			if (suggestion) {
 				showSuggestion(state, suggestion, state.inputGeneration, true);
 			} else {
-				state.regenerateFrom = "";
 				onManualTrigger();
 			}
 			return { consume: true };
@@ -3624,7 +3625,6 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 			setEditorText: (text) => ctx.ui.setEditorText(text),
 			publishWidget,
 			renderGhost: undefined,
-			regenerateFrom: "",
 			redoKey:
 				(effective.redoKey ?? DEFAULT_REDO_KEY).trim().toLowerCase() === KEY_OFF
 					? ""
@@ -3705,10 +3705,6 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 		externalMessages?: unknown[],
 		source: "auto" | "manual" = "auto",
 	): Promise<void> {
-		// Take the regenerate marker now, so a request that skips, fails, or is
-		// cancelled can never leave it behind for a later suggestion.
-		const regeneratedFrom = ref.state?.regenerateFrom ?? "";
-		if (ref.state) ref.state.regenerateFrom = "";
 		try {
 			if (!isInteractiveContext(ctx)) return;
 			if (!ref.state || !effective) return;
@@ -3741,7 +3737,7 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 				diag("skip", { why: "editor_not_empty", source });
 				return;
 			}
-			await maybeCompute(ctx, externalMessages, source === "manual", regeneratedFrom);
+			await maybeCompute(ctx, externalMessages, source === "manual");
 		} catch (err) {
 			diag("settled_error", { err: String(err).slice(0, 160) });
 			console.warn("next-prompt: settled-turn handler failed", err);
@@ -3801,7 +3797,6 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 		ctx: HostCtx,
 		externalMessages?: unknown[],
 		manual = false,
-		regeneratedFrom = "",
 	): Promise<void> {
 		if (!ref.state || !effective) return;
 		const cfg = withSessionModel(effective, sessionModel);
@@ -4081,7 +4076,7 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 						// Retry once on the new model. It can't switch again: a refusal
 						// from the fallback itself fails the model check above.
 						if (ref.state === state)
-							await maybeCompute(ctx, externalMessages, manual, regeneratedFrom);
+							await maybeCompute(ctx, externalMessages, manual);
 						return;
 					}
 					diag("safeguard_fallback_missing", { ...request, to });
@@ -4127,6 +4122,16 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 			.join("\n");
 		const clean = sanitizeSuggestion(raw, cfg);
 		diag("sanitize", { rawLen: raw.length, cleanLen: clean.length });
+		if (clean && suggestionKey(clean) === state.lastShownKey) {
+			if (renderGate(state, generation, host === "pi")) return;
+			// Don't let delete-to-empty resurrect a rejected suggestion.
+			dismissSuggestion(state);
+			state.lastSuggestion = "";
+			diag("duplicate", { ...request });
+			if (manual && cfg.sameSuggestionNotice !== false)
+				ctx.ui.notify("next-prompt: couldn't find a different suggestion", "info");
+			return;
+		}
 		// Ghost ownership re-acquire (live-observed 2026-09-09): after our
 		// session-start install, another extension can still replace the
 		// editor — pi-powerline-footer installs its editorFactory at session
@@ -4147,17 +4152,8 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 			installGhostEditor(ctx, state);
 		}
 		if (clean) {
-			if (ref.state === state) {
+			if (ref.state === state)
 				showSuggestion(state, clean, generation, host === "pi", request);
-				if (
-					cfg.sameSuggestionNotice !== false &&
-					regeneratedFrom &&
-					clean.trim().toLowerCase() === regeneratedFrom.trim().toLowerCase()
-				) {
-					diag("regenerate_same");
-					ctx.ui.notify("next-prompt: regenerated the same suggestion", "info");
-				}
-			}
 		} else if (isSentinelOutput(raw)) {
 			// The model abstained. Stay silent for the automatic suggestion, but a
 			// key press with no visible result would look like a dead key.

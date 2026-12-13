@@ -25,9 +25,8 @@ in-flight model call aborted the instant you submit, start a turn, or the agent 
 ## About this fork
 
 This is a fork of [`@gamaraan/next-prompt`](https://www.npmjs.com/package/@gamaraan/next-prompt)
-by gamaraan, tracking upstream and adding one fix: a suggestion over an empty
-editor survives terminal focus, mouse and navigation input, instead of being
-dismissed when you switch back to the terminal.
+by gamaraan. It keeps suggestions visible when you switch back to the terminal
+and filters out consecutive duplicate suggestions.
 
 Install the upstream package instead if you do not need that.
 
@@ -96,9 +95,12 @@ new suggestion. Changed your mind again? **`Ctrl+=`** (or `Ctrl+Plus`) redoes
 the regenerate: it clears the draft again and brings the regenerated
 suggestion back without a new model call, or regenerates if you undid it
 before it arrived. Redo only works while the box still holds the restored
-draft unchanged, and only for regenerate; Pi's editor has no general redo. If the new suggestion comes back identical,
-a short "regenerated the same suggestion" note says so. Each press is a new
-model call.
+draft unchanged, and only for regenerate; Pi's editor has no general redo.
+
+Next-prompt checks each new suggestion against the last one shown in this
+session, even across turns. Changes to capitalization, spacing or final
+punctuation don't count. Repeats stay hidden. Manual requests get a short
+notice. Redo and delete-to-empty still restore cached suggestions without a call.
 
 Change it with `regenerateKey`. It is ignored when it matches `acceptKey`; so if
 you set `acceptKey` to `"shift+right"`, pick another `regenerateKey`.
@@ -278,11 +280,11 @@ comes from the host's `CONFIG_DIR_NAME`:
 | `acceptKey` | `"alt+/"` | Any pi-tui `KeyId` (e.g. `"alt+/"`, `"ctrl+space"`, `"shift+enter"`). Intercepted **before** the base editor, so keys like `ctrl+space` (`\x00`) won't pollute the box. Accept only fires when a suggestion is showing and the autocomplete dropdown is closed. While another component has focus, such as an extension's full-screen view or an overlay, keys pass through untouched, so binding a key like `"right"` doesn't steal it from them. |
 | `spinner` | `"manual"` | `"manual"`: spinner only for suggestions you ask for (accept-key trigger, regenerate, redo). `"always"`: also for the automatic suggestion after each response. `"off"`: never. Ghost modes only. |
 | `regenerateClearsText` | `"any"` | What `regenerateKey` may clear first. `"any"`: any text, including a draft. `"accepted"`: only an accepted suggestion you haven't edited. `"none"`: regenerate only works on an empty box. |
-| `sameSuggestionNotice` | `true` | Notify when a regenerate returns the same suggestion. |
+| `sameSuggestionNotice` | `true` | Notify when a manual request returns a duplicate. Turning this off still blocks repeats. |
 | `manualAfterInterrupt` | `true` | Let key-press suggestions run after an interrupted or failed reply. Automatic suggestions never do. |
 | `debugMaxBytes` | `52428800` | Debug log rotation cap in bytes (50 MB, roughly two years of daily use); past it the log moves to `.1`. `0` = no cap. Global config only. |
 | `redoKey` | `"ctrl+="` | Any pi-tui `KeyId`; `ctrl+shift+…` of the same key also matches, so Ctrl+Plus works. Redoes a regenerate after `Ctrl+-` undid it. `"off"` disables it. |
-| `regenerateKey` | `"shift+right"` | Any pi-tui `KeyId`. On an idle agent, clears the input box (see `regenerateClearsText`) and computes a fresh suggestion; notes when the result is unchanged. Ignored when it equals `acceptKey`; `"off"` disables it. |
+| `regenerateKey` | `"shift+right"` | Any pi-tui `KeyId`. On an idle agent, clears the input box (see `regenerateClearsText`) and asks for a fresh suggestion. Ignored when it equals `acceptKey`; `"off"` disables it. |
 | `autoTrigger` | `true` | When `true` (default), suggestions are computed automatically after every settled turn. When `false`, manual-only: the accept key doubles as the manual trigger (first press generates, second press accepts, in-flight press is a no-op). |
 | `autoTriggerKey` | `"alt+n"` | Any pi-tui `KeyId`; flips auto-trigger for the current chat and saves the choice in that session. `"off"` disables it, and so does a key that `acceptKey`, `regenerateKey`, or `redoKey` already uses. Read when the extension loads, so a change applies after `/reload`. Global config only. |
 | `renderMode` | `"widget"` | `"widget"` (below-editor line), `"ghost"` (inline greyed text in the box), or `"both"` (inline ghost + below-editor widget). On OMP, `ghost`/`both` work too (see the editor-coexistence note above). |

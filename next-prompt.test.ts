@@ -1693,7 +1693,6 @@ describe("real pi-tui editor integration", () => {
 			lastSuggestion: "",
 			acceptKey: "alt+/",
 			regenerateKey: "shift+right",
-			regenerateFrom: "",
 			redoKey: "ctrl+=",
 			regenerateClearsText: "any",
 			regenCleared: "",
@@ -4009,11 +4008,19 @@ describe("manual trigger (autoTrigger off)", () => {
 
 const SHIFT_RIGHT = "\x1b[1;2C";
 
+function reply(text: string): FakeCompleteResult {
+	return { content: [{ type: "text", text }], stopReason: "stop" };
+}
+
+function nextReplies(...texts: string[]): () => FakeCompleteResult {
+	return () => reply(texts.shift() ?? "NONE");
+}
+
 describe("regenerate key", () => {
 	test("G1: shift+right over a showing suggestion computes a new one without accepting", async () => {
 		const { fake } = await setup({
 			branch: [assistantEntry("a")],
-			completeResult: { content: [{ type: "text", text: "first idea" }], stopReason: "stop" },
+			completeResult: nextReplies("first idea", "second idea"),
 		});
 		await fake.handlers.get("agent_settled")!({}, fake.ctx);
 		expect(fake.widgetContent?.[0] ?? "").toContain("first idea");
@@ -4021,7 +4028,8 @@ describe("regenerate key", () => {
 		expect(fake.calls.complete).toHaveLength(2);
 		expect(fake.editorText).toBe("");
 		await new Promise((r) => setTimeout(r, 0));
-		expect(fake.widgetContent?.[0] ?? "").toContain("first idea");
+		expect(fake.widgetContent?.[0] ?? "").toContain("second idea");
+		expect(fake.calls.complete).toHaveLength(2);
 	});
 
 	test("G2: shift+right with nothing showing computes a suggestion", async () => {
@@ -4033,7 +4041,7 @@ describe("regenerate key", () => {
 	test("G7: shift+right over an accepted, unedited suggestion clears it and regenerates", async () => {
 		const { fake } = await setup({
 			branch: [assistantEntry("a")],
-			completeResult: { content: [{ type: "text", text: "first idea" }], stopReason: "stop" },
+			completeResult: nextReplies("first idea", "second idea", "third idea"),
 		});
 		await fake.handlers.get("agent_settled")!({}, fake.ctx);
 		fake.inputHandler!("\x1b/");
@@ -4050,27 +4058,40 @@ describe("regenerate key", () => {
 		expect(fake.calls.complete).toHaveLength(3);
 	});
 
-	test("G8: a regenerate that returns the same suggestion says so; a first suggestion does not", async () => {
+	test("persistent repeats stay hidden across manual requests", async () => {
 		const { fake } = await setup({
 			branch: [assistantEntry("a")],
 			completeResult: { content: [{ type: "text", text: "same idea" }], stopReason: "stop" },
 		});
-		const notes = () => fake.calls.notifies.filter(([m]) => m.includes("same suggestion"));
 		await fake.handlers.get("agent_settled")!({}, fake.ctx);
-		expect(notes()).toHaveLength(0);
-		fake.inputHandler!(SHIFT_RIGHT);
-		await new Promise((r) => setTimeout(r, 0));
-		expect(fake.widgetContent?.[0] ?? "").toContain("same idea");
-		expect(notes()).toHaveLength(1);
-		// A cancelled regenerate leaves no marker behind.
-		fake.inputHandler!(SHIFT_RIGHT);
-		fake.inputHandler!("x");
-		fake.setEditorText("");
-		// A plain manual trigger (nothing showing) is not a regenerate.
-		fake.inputHandler!("\x7f");
-		fake.inputHandler!("\x1b/");
-		await new Promise((r) => setTimeout(r, 0));
-		expect(notes()).toHaveLength(1);
+		for (const key of [SHIFT_RIGHT, "\x1b/"]) {
+			fake.inputHandler!(key);
+			await new Promise((r) => setTimeout(r, 0));
+			expect(fake.widgetContent).toBeUndefined();
+			expect(fake.editorText).toBe("");
+		}
+		expect(fake.calls.complete).toHaveLength(3);
+		expect(fake.calls.notifies).toHaveLength(2);
+		expect(fake.calls.notifies[0]![0]).toContain("couldn't find a different suggestion");
+	});
+
+	test("automatic suggestions deduplicate across turns, not across sessions", async () => {
+		const { fake } = await setup({
+			branch: [assistantEntry("a")],
+			completeResult: nextReplies("run tests", "run tests", "run tests"),
+		});
+		const settle = () => fake.handlers.get("agent_settled")!({}, fake.ctx);
+		await settle();
+		fake.handlers.get("input")!({}, fake.ctx);
+		fake.handlers.get("agent_start")!({}, fake.ctx);
+		await settle();
+		expect(fake.calls.complete).toHaveLength(2);
+		expect(fake.widgetContent).toBeUndefined();
+		expect(fake.calls.notifies).toHaveLength(0);
+		await fake.handlers.get("session_start")!({}, fake.ctx);
+		await settle();
+		expect(fake.widgetContent?.[0] ?? "").toContain("run tests");
+		expect(fake.calls.complete).toHaveLength(3);
 	});
 
 	test("G9: regenerateClearsText limits what shift+right may clear", async () => {
@@ -4130,7 +4151,8 @@ describe("regenerate key", () => {
 		fake.inputHandler!(SHIFT_RIGHT);
 		await new Promise((r) => setTimeout(r, 0));
 		expect(fake.calls.complete).toHaveLength(2);
-		expect(fake.calls.notifies.filter(([m]) => m.includes("same suggestion"))).toHaveLength(0);
+		expect(fake.widgetContent).toBeUndefined();
+		expect(fake.calls.notifies).toHaveLength(0);
 	});
 
 	test("G12: manualAfterInterrupt false keeps key presses from computing after an aborted turn", async () => {
@@ -4477,9 +4499,9 @@ describe("generating spinner", () => {
 		expect(fake.calls.complete).toHaveLength(2);
 		expect(frameIn(paint())).toBeDefined();
 		// A text-key release over typed text must not dismiss or abort anything.
-		fake.resolveComplete();
+		fake.resolveComplete(reply("new suggestion"));
 		await new Promise((r) => setTimeout(r, 0));
-		expect(paint()).toContain("suggestion");
+		expect(paint()).toContain("new suggestion");
 		expect(fake.inputHandler!("\x1b[105;1:3u")).toBeUndefined();
 		expect(paint()).toContain("suggestion");
 	});
