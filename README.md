@@ -99,8 +99,10 @@ draft unchanged, and only for regenerate; Pi's editor has no general redo.
 
 Next-prompt checks each new suggestion against the last one shown in this
 session, even across turns. Changes to capitalization, spacing or final
-punctuation don't count. Repeats stay hidden. Manual requests get a short
-notice. Redo and delete-to-empty still restore cached suggestions without a call.
+punctuation don't count. If the model repeats itself, next-prompt asks it once
+for a different angle. If it repeats again, nothing appears in the editor.
+Manual requests get a short notice. An “Allow this once” grant skips the extra
+call. Redo and delete-to-empty still restore cached suggestions without a call.
 
 Change it with `regenerateKey`. It is ignored when it matches `acceptKey`; so if
 you set `acceptKey` to `"shift+right"`, pick another `regenerateKey`.
@@ -280,7 +282,7 @@ comes from the host's `CONFIG_DIR_NAME`:
 | `acceptKey` | `"alt+/"` | Any pi-tui `KeyId` (e.g. `"alt+/"`, `"ctrl+space"`, `"shift+enter"`). Intercepted **before** the base editor, so keys like `ctrl+space` (`\x00`) won't pollute the box. Accept only fires when a suggestion is showing and the autocomplete dropdown is closed. While another component has focus, such as an extension's full-screen view or an overlay, keys pass through untouched, so binding a key like `"right"` doesn't steal it from them. |
 | `spinner` | `"manual"` | `"manual"`: spinner only for suggestions you ask for (accept-key trigger, regenerate, redo). `"always"`: also for the automatic suggestion after each response. `"off"`: never. Ghost modes only. |
 | `regenerateClearsText` | `"any"` | What `regenerateKey` may clear first. `"any"`: any text, including a draft. `"accepted"`: only an accepted suggestion you haven't edited. `"none"`: regenerate only works on an empty box. |
-| `sameSuggestionNotice` | `true` | Notify when a manual request returns a duplicate. Turning this off still blocks repeats. |
+| `sameSuggestionNotice` | `true` | Notify when a manual request runs out of attempts with a duplicate. Turning this off still blocks repeats. |
 | `manualAfterInterrupt` | `true` | Let key-press suggestions run after an interrupted or failed reply. Automatic suggestions never do. |
 | `debugMaxBytes` | `52428800` | Debug log rotation cap in bytes (50 MB, roughly two years of daily use); past it the log moves to `.1`. `0` = no cap. Global config only. |
 | `redoKey` | `"ctrl+="` | Any pi-tui `KeyId`; `ctrl+shift+…` of the same key also matches, so Ctrl+Plus works. Redoes a regenerate after `Ctrl+-` undid it. `"off"` disables it. |

@@ -4058,7 +4058,28 @@ describe("regenerate key", () => {
 		expect(fake.calls.complete).toHaveLength(3);
 	});
 
-	test("persistent repeats stay hidden across manual requests", async () => {
+	test("G8: a cosmetic repeat of an accepted suggestion gets a targeted retry, not the draft", async () => {
+		const { fake } = await setup({
+			branch: [assistantEntry("choose a step")],
+			completeResult: nextReplies("ok start with 1", '"OK   start with 1!"', "what does step 1 involve?"),
+		});
+		await fake.handlers.get("agent_settled")!({}, fake.ctx);
+		fake.inputHandler!("\x1b/");
+		fake.setEditorText("ok start with 1 private draft");
+		fake.inputHandler!(SHIFT_RIGHT);
+		await new Promise((r) => setTimeout(r, 0));
+		expect(fake.calls.complete).toHaveLength(3);
+		const retry = fake.calls.complete[2]!;
+		expect(retry.systemPrompt).toContain(MANUAL_REQUEST_ADDENDUM);
+		expect(retry.systemPrompt).toContain("different concrete angle");
+		expect(JSON.stringify(retry.messages)).toContain("OK   start with 1!");
+		expect(JSON.stringify(fake.calls.complete)).not.toContain("private draft");
+		expect(fake.calls.notifies).toHaveLength(0);
+		fake.inputHandler!("\x1b/");
+		expect(fake.editorText).toBe("what does step 1 involve?");
+	});
+
+	test("persistent repeats stay hidden across manual requests, even after retry exhaustion", async () => {
 		const { fake } = await setup({
 			branch: [assistantEntry("a")],
 			completeResult: { content: [{ type: "text", text: "same idea" }], stopReason: "stop" },
@@ -4070,7 +4091,7 @@ describe("regenerate key", () => {
 			expect(fake.widgetContent).toBeUndefined();
 			expect(fake.editorText).toBe("");
 		}
-		expect(fake.calls.complete).toHaveLength(3);
+		expect(fake.calls.complete).toHaveLength(5);
 		expect(fake.calls.notifies).toHaveLength(2);
 		expect(fake.calls.notifies[0]![0]).toContain("couldn't find a different suggestion");
 	});
@@ -4078,20 +4099,20 @@ describe("regenerate key", () => {
 	test("automatic suggestions deduplicate across turns, not across sessions", async () => {
 		const { fake } = await setup({
 			branch: [assistantEntry("a")],
-			completeResult: nextReplies("run tests", "run tests", "run tests"),
+			completeResult: nextReplies("run tests", "run tests", "run tests", "run tests"),
 		});
 		const settle = () => fake.handlers.get("agent_settled")!({}, fake.ctx);
 		await settle();
 		fake.handlers.get("input")!({}, fake.ctx);
 		fake.handlers.get("agent_start")!({}, fake.ctx);
 		await settle();
-		expect(fake.calls.complete).toHaveLength(2);
+		expect(fake.calls.complete).toHaveLength(3);
 		expect(fake.widgetContent).toBeUndefined();
 		expect(fake.calls.notifies).toHaveLength(0);
 		await fake.handlers.get("session_start")!({}, fake.ctx);
 		await settle();
 		expect(fake.widgetContent?.[0] ?? "").toContain("run tests");
-		expect(fake.calls.complete).toHaveLength(3);
+		expect(fake.calls.complete).toHaveLength(4);
 	});
 
 	test("G9: regenerateClearsText limits what shift+right may clear", async () => {
@@ -4150,7 +4171,7 @@ describe("regenerate key", () => {
 		await fake.handlers.get("agent_settled")!({}, fake.ctx);
 		fake.inputHandler!(SHIFT_RIGHT);
 		await new Promise((r) => setTimeout(r, 0));
-		expect(fake.calls.complete).toHaveLength(2);
+		expect(fake.calls.complete).toHaveLength(3);
 		expect(fake.widgetContent).toBeUndefined();
 		expect(fake.calls.notifies).toHaveLength(0);
 	});
@@ -4450,6 +4471,28 @@ describe("generating spinner", () => {
 		expect(fake.calls.complete).toHaveLength(2);
 		expect(paint()).not.toContain("suggestion");
 		expect(frameIn(paint())).toBeDefined();
+	});
+
+	test("a duplicate never flashes as ghost text and typing cancels the retry", async () => {
+		const { fake, paint } = await ghostSetup("ghost");
+		const settle = fake.handlers.get("agent_settled")!({}, fake.ctx);
+		fake.resolveComplete(reply("ok start with 1"));
+		await settle;
+		expect(paint()).toContain("ok start with 1");
+		fake.inputHandler!(SHIFT_RIGHT);
+		fake.resolveComplete(reply("ok start with 1"));
+		await new Promise((r) => setTimeout(r, 0));
+		expect(paint()).not.toContain("ok start with 1");
+		expect(frameIn(paint())).toBeDefined();
+		fake.inputHandler!(SHIFT_RIGHT);
+		expect(fake.calls.complete).toHaveLength(3);
+		fake.inputHandler!("x");
+		expect(fake.calls.complete[2]!.signal?.aborted).toBe(true);
+		expect(frameIn(paint())).toBeUndefined();
+		fake.resolveComplete(reply("stale alternative"));
+		await new Promise((r) => setTimeout(r, 0));
+		expect(paint()).not.toContain("stale alternative");
+		expect(fake.calls.notifies).toHaveLength(0);
 	});
 
 	test("SP5: a pending re-show of the old suggestion cannot cover a manual request", async () => {
@@ -5099,8 +5142,12 @@ describe("cross-destination consent", () => {
 			provider: "anthropic",
 			id: "haiku",
 		});
-		// Request duration: nothing persisted to the consent file.
+		// Request duration: no persistence or extra disclosure for a duplicate.
 		expect(consentsOnDisk()).toHaveLength(0);
+		await fake.handlers.get("agent_settled")!({}, fake.ctx);
+		expect(fake.calls.selects).toHaveLength(2);
+		expect(fake.calls.complete).toHaveLength(2);
+		expect(fake.widgetContent).toBeUndefined();
 	});
 
 	test("C2: decline → zero complete calls + warning, no re-prompt on second settle", async () => {
@@ -5266,7 +5313,7 @@ describe("cross-destination consent", () => {
 		]);
 		await fake.handlers.get("agent_settled")!({}, fake.ctx);
 		expect(fake.calls.selects).toHaveLength(1);
-		expect(fake.calls.complete).toHaveLength(2);
+		expect(fake.calls.complete).toHaveLength(3); // includes duplicate retry
 	});
 
 	test("C7c: styled/trimmed always-allow label persists the provider pair", async () => {
@@ -5367,7 +5414,7 @@ describe("cross-destination consent", () => {
 		// Same session: granted for the session, no second dialog.
 		await fake.handlers.get("agent_settled")!({}, fake.ctx);
 		expect(fake.calls.selects).toHaveLength(1);
-		expect(fake.calls.complete).toHaveLength(2);
+		expect(fake.calls.complete).toHaveLength(3); // includes duplicate retry
 		expect(consentsOnDisk()).toHaveLength(0);
 		// New session: the session grant is gone → re-prompt.
 		const { fake: fake2 } = await setupCross({ selectResult: "session" });
@@ -6314,14 +6361,15 @@ describe("OMP completion transport (completeSimple)", () => {
 		expect(loaderCalls).toBe(0);
 	});
 
-	test("C2: OMP completion calls completeSimple exactly once per settle; loader runs once (cached)", async () => {
+	test("C2: OMP uses the cached completion module for the next settle and duplicate retry", async () => {
 		const { fake } = await setupOmp({ branch: [assistantEntry("a")] });
 		await fake.handlers.get("agent_end")!({}, fake.ctx);
 		expect(fake.calls.ompComplete).toHaveLength(1);
 		expect(fake.loaderCalls).toBe(1);
-		// Second settle: cached module, no second load.
+		// Second settle: same suggestion twice, no second module load.
 		await fake.handlers.get("agent_end")!({}, fake.ctx);
-		expect(fake.calls.ompComplete).toHaveLength(2);
+		expect(fake.calls.ompComplete).toHaveLength(3);
+		expect(fake.widgetContent).toBeUndefined();
 		expect(fake.loaderCalls).toBe(1);
 	});
 
@@ -8192,8 +8240,8 @@ describe("safeguard fallback", () => {
 		expect(fake.widgetContent?.[0] ?? "").toContain("fallback suggestion");
 		// Later suggestions in the same chat go straight to the fallback.
 		await fake.handlers.get("agent_settled")!({}, fake.ctx);
-		expect(fake.calls.complete).toHaveLength(3);
-		expect((fake.calls.complete[2]!.model as { provider: string }).provider).toBe("nanogpt");
+		expect(fake.calls.complete.slice(2).map((c) => (c.model as { provider: string }).provider))
+			.toEqual(["nanogpt", "nanogpt"]); // the duplicate retry stays on the same model
 	});
 
 	test("a refusal from the fallback itself does not loop", async () => {
